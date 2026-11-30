@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,6 +15,10 @@ import (
 
 var json = jsoniter.ConfigCompatibleWithStandardLibrary
 var draining atomic.Bool
+
+// maxRequestBodyBytes caps JSON request bodies for /api/query and /api/execute.
+// Tunable via DUCKTAPE_MAX_REQUEST_BODY_BYTES.
+var maxRequestBodyBytes = envIntDefault("DUCKTAPE_MAX_REQUEST_BODY_BYTES", 16*1024*1024)
 
 func SetDraining(v bool) {
 	draining.Store(v)
@@ -45,24 +50,29 @@ func RegisterApiRoutes(mux *http.ServeMux) {
 	mux.HandleFunc(fmt.Sprintf("GET %s", ducktape.PingRoute), handlePing)
 }
 
-func getRequestBody[T any](r *http.Request) (T, error) {
+func getRequestBody[T any](w http.ResponseWriter, r *http.Request) (T, error) {
 	var request T
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(maxRequestBodyBytes)))
 	if err != nil {
 		var zero T
-		return zero, fmt.Errorf("failed to read the request body: %v", err)
+		return zero, fmt.Errorf("failed to read the request body: %w", err)
 	}
 	if err := json.Unmarshal(body, &request); err != nil {
 		var zero T
-		return zero, fmt.Errorf("failed to unmarshal the request: %v", err)
+		return zero, fmt.Errorf("failed to unmarshal the request: %w", err)
 	}
 	return request, nil
 }
 
 func handleBadRequestJSON[T any](w http.ResponseWriter, response T, err error) {
+	status := http.StatusBadRequest
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		status = http.StatusRequestEntityTooLarge
+	}
 	slog.Error("returning bad request", slog.Any("error", err))
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusBadRequest)
+	w.WriteHeader(status)
 
 	body, marshalErr := json.Marshal(response)
 	if marshalErr != nil {
