@@ -20,9 +20,18 @@ import (
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
+	authToken  string
 }
 
-func NewClient(baseURL string) *Client {
+type ClientOption func(*Client)
+
+func WithAuthToken(token string) ClientOption {
+	return func(c *Client) {
+		c.authToken = token
+	}
+}
+
+func NewClient(baseURL string, opts ...ClientOption) *Client {
 	tr := &http2.Transport{
 		AllowHTTP: true,
 		// Below the server's 2m idle timeout, so the client closes idle connections
@@ -33,7 +42,19 @@ func NewClient(baseURL string) *Client {
 			return d.DialContext(ctx, network, addr)
 		},
 	}
-	return &Client{baseURL: baseURL, httpClient: &http.Client{Transport: tr}}
+	c := &Client{baseURL: baseURL, httpClient: &http.Client{Transport: tr}}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+func (c *Client) setAuthHeader(req *http.Request) {
+	if c.authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.authToken)
+	}
 }
 
 func (c *Client) Ping(
@@ -47,6 +68,7 @@ func (c *Client) Ping(
 	}
 
 	req.Header.Set(DuckDBConnectionStringHeader, connectionString)
+	c.setAuthHeader(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -81,6 +103,7 @@ func (c *Client) Execute(
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(DuckDBConnectionStringHeader, connectionString)
+	c.setAuthHeader(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -115,6 +138,7 @@ func (c *Client) Query(
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(DuckDBConnectionStringHeader, connectionString)
+	c.setAuthHeader(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -200,6 +224,7 @@ func (c *Client) CheckZerobus(ctx context.Context, target ZerobusTarget) error {
 	for key, value := range target.headers() {
 		req.Header.Set(key, value)
 	}
+	c.setAuthHeader(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -255,6 +280,7 @@ func streamAppend(
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
+	c.setAuthHeader(req)
 
 	pr, pw := io.Pipe()
 
