@@ -2,6 +2,7 @@ package utils
 
 import (
 	"database/sql/driver"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -228,5 +229,53 @@ func TestNewConnector_InMemoryLockdown(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected SET disabled_filesystems to fail under lock_configuration")
 		}
+	}
+}
+
+func TestNewConnector_FileDSNLockdown(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+
+	connector, err := NewConnector(t.Context(), dbPath)
+	if err != nil {
+		t.Fatalf("NewConnector(%q) failed: %v", dbPath, err)
+	}
+	defer connector.Close()
+
+	db := connector.GetDB()
+
+	// Normal SQL works on a file DSN under lockdown.
+	if _, err := db.ExecContext(t.Context(), `CREATE TABLE items (id INTEGER, name VARCHAR)`); err != nil {
+		t.Fatalf("CREATE TABLE failed: %v", err)
+	}
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO items VALUES (1, 'alpha')`); err != nil {
+		t.Fatalf("INSERT failed: %v", err)
+	}
+	var name string
+	if err := db.QueryRowContext(t.Context(), `SELECT name FROM items WHERE id = 1`).Scan(&name); err != nil {
+		t.Fatalf("SELECT failed: %v", err)
+	}
+	if name != "alpha" {
+		t.Fatalf("expected 'alpha', got %q", name)
+	}
+
+	// Local filesystem reads fail under lockdown.
+	var content string
+	if err := db.QueryRowContext(t.Context(), `SELECT read_text('/etc/passwd')`).Scan(&content); err == nil {
+		t.Fatal("expected read_text('/etc/passwd') to fail under lockdown")
+	}
+
+	// Extension installation fails under lockdown.
+	if _, err := db.ExecContext(t.Context(), `INSTALL httpfs`); err == nil {
+		t.Fatal("expected INSTALL httpfs to fail under lockdown")
+	}
+
+	// Re-enabling external access fails because configuration is locked.
+	if _, err := db.ExecContext(t.Context(), `SET enable_external_access = true`); err == nil {
+		t.Fatal("expected SET enable_external_access to fail under lock_configuration")
+	}
+
+	// CHECKPOINT works on the open file DB under lockdown.
+	if _, err := db.ExecContext(t.Context(), `CHECKPOINT`); err != nil {
+		t.Fatalf("CHECKPOINT failed: %v", err)
 	}
 }

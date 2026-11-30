@@ -28,6 +28,16 @@ var lockdownQueries = []string{
 	`SET lock_configuration = true`,
 }
 
+// fileLockdownQueries hardens file-backed DuckDB connections without disabling
+// LocalFileSystem, which DuckDB still needs to commit WAL/database writes.
+var fileLockdownQueries = []string{
+	`SET enable_external_access = false`,
+	`SET autoinstall_known_extensions = false`,
+	`SET autoload_known_extensions = false`,
+	`SET allow_community_extensions = false`,
+	`SET lock_configuration = true`,
+}
+
 type Connector struct {
 	connector *duckdb.Connector
 	db        *sql.DB
@@ -41,25 +51,22 @@ func NewConnector(ctx context.Context, dsn string) (*Connector, error) {
 	target, params := parseDSN(dsn)
 	tokens, hasToken := params["motherduck_token"]
 	if !hasToken {
+		queries := fileLockdownQueries
 		if isInMemoryDSN(dsn) {
-			var initOnce sync.Once
-			var initErr error
-			c, err := duckdb.NewConnector(dsn, func(execer driver.ExecerContext) error {
-				initOnce.Do(func() {
-					initErr = execQueries(ctx, execer, lockdownQueries)
-				})
-				return initErr
+			queries = lockdownQueries
+		}
+		var initOnce sync.Once
+		var initErr error
+		c, err := duckdb.NewConnector(dsn, func(execer driver.ExecerContext) error {
+			initOnce.Do(func() {
+				initErr = execQueries(ctx, execer, queries)
 			})
-			if err != nil {
-				return nil, fmt.Errorf("failed to create connector: %w", err)
-			}
-			return &Connector{connector: c, db: sql.OpenDB(c)}, nil
-		}
-		db, err := sql.Open("duckdb", dsn)
+			return initErr
+		})
 		if err != nil {
-			return nil, fmt.Errorf("failed to open duckdb: %w", err)
+			return nil, fmt.Errorf("failed to create connector: %w", err)
 		}
-		return &Connector{db: db}, nil
+		return &Connector{connector: c, db: sql.OpenDB(c)}, nil
 	}
 	if tokens[0] == "" {
 		return nil, fmt.Errorf("motherduck_token is empty")
