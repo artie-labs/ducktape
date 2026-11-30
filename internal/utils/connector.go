@@ -15,6 +15,14 @@ import (
 	"github.com/duckdb/duckdb-go/v2"
 )
 
+// allowedDSNParams is the lowercase allowlist of DuckDB/MotherDuck DSN query
+// parameters accepted by NewConnector across all connection paths.
+var allowedDSNParams = map[string]struct{}{
+	"motherduck_token":                      {},
+	"motherduck_grpc_local_subchannel_pool": {},
+	"custom_user_agent":                     {},
+}
+
 type Connector struct {
 	connector *duckdb.Connector
 	db        *sql.DB
@@ -45,10 +53,17 @@ func NewConnector(ctx context.Context, dsn string) (*Connector, error) {
 		
 	}
 	
-	target, params := parseDSN(dsn)
+	target, params, err := parseDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
 	tokens, hasToken := params["motherduck_token"]
 	if !hasToken {
-		db, err := sql.Open("duckdb", dsn)
+		sanitizedDSN := target
+		if encoded := params.Encode(); encoded != "" {
+			sanitizedDSN = fmt.Sprintf("%s?%s", target, encoded)
+		}
+		db, err := sql.Open("duckdb", sanitizedDSN)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open duckdb: %w", err)
 		}
@@ -109,18 +124,29 @@ func escapeSQLString(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
 }
 
-func parseDSN(dsn string) (string, url.Values) {
-	empty := url.Values{}
+func parseDSN(dsn string) (string, url.Values, error) {
 	parts := strings.SplitN(dsn, "?", 2)
 	if len(parts) != 2 {
-		return "", empty
+		return dsn, url.Values{}, nil
 	}
 
-	params, err := url.ParseQuery(parts[1])
+	rawParams, err := url.ParseQuery(parts[1])
 	if err != nil {
-		return "", empty
+		return "", nil, fmt.Errorf("invalid DSN query parameters: %w", err)
 	}
-	return parts[0], params
+
+	params := make(url.Values, len(rawParams))
+	for key, values := range rawParams {
+		lower := strings.ToLower(key)
+		if _, ok := allowedDSNParams[lower]; !ok {
+			return "", nil, fmt.Errorf("unsupported DSN parameter: %q", key)
+		}
+		if len(values) != 1 || params.Has(lower) {
+			return "", nil, fmt.Errorf("duplicate DSN parameter: %q", key)
+		}
+		params.Set(lower, values[0])
+	}
+	return parts[0], params, nil
 }
 
 func (c *Connector) GetDB() *sql.DB {
