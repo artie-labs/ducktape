@@ -22,7 +22,7 @@ func handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	request, err := getRequestBody[ducktape.QueryRequest](r)
+	request, err := getRequestBody[ducktape.QueryRequest](w, r)
 	if err != nil {
 		errMsg := err.Error()
 		handleBadRequestJSON(w, ducktape.QueryResponse{Error: &errMsg}, err)

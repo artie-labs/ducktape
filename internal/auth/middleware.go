@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -21,7 +22,15 @@ type Config struct {
 
 func ConfigFromEnv() Config {
 	token := strings.TrimSpace(os.Getenv(EnvAuthToken))
-	required := strings.EqualFold(strings.TrimSpace(os.Getenv(EnvAuthRequired)), "true")
+	required := false
+	if raw := strings.TrimSpace(os.Getenv(EnvAuthRequired)); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			slog.Warn("invalid DUCKTAPE_AUTH_REQUIRED value; defaulting to false", slog.String("value", raw))
+		} else {
+			required = parsed
+		}
+	}
 	if required {
 		if token == "" {
 			slog.Warn("DUCKTAPE_AUTH_REQUIRED is enabled without DUCKTAPE_AUTH_TOKEN; all API requests will be rejected")
@@ -51,9 +60,9 @@ func isAuthorized(cfg Config, authHeader string) bool {
 	if authHeader == "" {
 		return !cfg.Required
 	}
-	if !strings.HasPrefix(authHeader, bearerPrefix) {
+	if len(authHeader) < len(bearerPrefix) || !strings.EqualFold(authHeader[:len(bearerPrefix)], bearerPrefix) {
 		return false
 	}
-	provided := strings.TrimPrefix(authHeader, bearerPrefix)
+	provided := authHeader[len(bearerPrefix):]
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(cfg.Token)) == 1
 }

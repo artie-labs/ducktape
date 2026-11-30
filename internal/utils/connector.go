@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -15,8 +14,12 @@ import (
 	"github.com/duckdb/duckdb-go/v2"
 )
 
-var allowedMotherDuckSettings = []string{
-	"motherduck_grpc_local_subchannel_pool",
+// allowedDSNParams is the lowercase allowlist of DuckDB/MotherDuck DSN query
+// parameters accepted by NewConnector across all connection paths.
+var allowedDSNParams = map[string]struct{}{
+	"motherduck_token":                      {},
+	"motherduck_grpc_local_subchannel_pool": {},
+	"custom_user_agent":                     {},
 }
 
 var lockdownQueries = []string{
@@ -40,10 +43,10 @@ var fileLockdownQueries = []string{
 	`SET lock_configuration = true`,
 }
 
-// ponytail: single mutex serializes microsecond-scale file-DSN lockdown checks
-// across concurrent connectors sharing duckdb-go's instance cache; switch to a
-// per-path mutex map if high-concurrency file-DSN churn ever shows contention.
-var fileLockdownMu sync.Mutex
+// ponytail: single mutex serializes microsecond-scale lockdown checks across
+// concurrent connectors sharing duckdb-go's instance cache; switch to a
+// per-path mutex map if high-concurrency cached-DSN churn ever shows contention.
+var lockdownMu sync.Mutex
 
 type Connector struct {
 	connector *duckdb.Connector
@@ -55,19 +58,22 @@ func NewConnector(ctx context.Context, dsn string) (*Connector, error) {
 		return nil, fmt.Errorf("rcfile DSN is not supported")
 	}
 
-	target, params := parseDSN(dsn)
+	target, params, err := parseDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
 	tokens, hasToken := params["motherduck_token"]
 	if !hasToken {
-		inMemory := isInMemoryDSN(dsn)
+		sanitizedDSN := target
+		if encoded := params.Encode(); encoded != "" {
+			sanitizedDSN = fmt.Sprintf("%s?%s", target, encoded)
+		}
+		inMemory := isInMemoryTarget(target)
 		var initOnce sync.Once
 		var initErr error
-		c, err := duckdb.NewConnector(dsn, func(execer driver.ExecerContext) error {
+		c, err := duckdb.NewConnector(sanitizedDSN, func(execer driver.ExecerContext) error {
 			initOnce.Do(func() {
-				if inMemory {
-					initErr = execQueries(ctx, execer, lockdownQueries)
-				} else {
-					initErr = applyFileLockdown(ctx, execer)
-				}
+				initErr = applyLockdown(ctx, execer, inMemory)
 			})
 			return initErr
 		})
@@ -87,9 +93,6 @@ func NewConnector(ctx context.Context, dsn string) (*Connector, error) {
 	for key := range params {
 		if !strings.HasPrefix(key, "motherduck_") {
 			continue
-		}
-		if !slices.Contains(allowedMotherDuckSettings, key) {
-			return nil, fmt.Errorf("unsupported motherduck setting: %q", key)
 		}
 		value := params.Get(key)
 		params.Del(key)
@@ -135,34 +138,29 @@ func NewConnector(ctx context.Context, dsn string) (*Connector, error) {
 	return &Connector{connector: c, db: sql.OpenDB(c)}, nil
 }
 
-func isInMemoryDSN(dsn string) bool {
-	if dsn == "" {
-		return true
-	}
-	return strings.HasPrefix(dsn, ":memory:")
+func isInMemoryTarget(target string) bool {
+	return target == "" || strings.HasPrefix(target, ":memory:")
 }
 
-func applyFileLockdown(ctx context.Context, execer driver.ExecerContext) error {
-	fileLockdownMu.Lock()
-	defer fileLockdownMu.Unlock()
+func applyLockdown(ctx context.Context, execer driver.ExecerContext, inMemory bool) error {
+	lockdownMu.Lock()
+	defer lockdownMu.Unlock()
 
-	if isFileLockedDown(ctx, execer) {
+	if isConfigLocked(ctx, execer) {
 		return nil
+	}
+	if inMemory {
+		return execQueries(ctx, execer, lockdownQueries)
 	}
 	return execQueries(ctx, execer, fileLockdownQueries)
 }
 
-func isFileLockedDown(ctx context.Context, execer driver.ExecerContext) bool {
+func isConfigLocked(ctx context.Context, execer driver.ExecerContext) bool {
 	queryer, ok := execer.(driver.QueryerContext)
 	if !ok {
 		return false
 	}
-	rows, err := queryer.QueryContext(ctx, `SELECT COUNT(*) FROM duckdb_settings() WHERE
-		(name = 'lock_configuration' AND value = 'true')
-		OR (name = 'enable_external_access' AND value = 'false')
-		OR (name = 'autoinstall_known_extensions' AND value = 'false')
-		OR (name = 'autoload_known_extensions' AND value = 'false')
-		OR (name = 'allow_community_extensions' AND value = 'false')`, nil)
+	rows, err := queryer.QueryContext(ctx, `SELECT COUNT(*) FROM duckdb_settings() WHERE name = 'lock_configuration' AND value = 'true'`, nil)
 	if err != nil {
 		return false
 	}
@@ -173,7 +171,7 @@ func isFileLockedDown(ctx context.Context, execer driver.ExecerContext) bool {
 		return false
 	}
 	count, ok := vals[0].(int64)
-	return ok && count == 5
+	return ok && count == 1
 }
 
 func execQueries(ctx context.Context, execer driver.ExecerContext, queries []string) error {
@@ -189,18 +187,29 @@ func escapeSQLString(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
 }
 
-func parseDSN(dsn string) (string, url.Values) {
-	empty := url.Values{}
+func parseDSN(dsn string) (string, url.Values, error) {
 	parts := strings.SplitN(dsn, "?", 2)
 	if len(parts) != 2 {
-		return "", empty
+		return dsn, url.Values{}, nil
 	}
 
-	params, err := url.ParseQuery(parts[1])
+	rawParams, err := url.ParseQuery(parts[1])
 	if err != nil {
-		return "", empty
+		return "", nil, fmt.Errorf("invalid DSN query parameters: %w", err)
 	}
-	return parts[0], params
+
+	params := make(url.Values, len(rawParams))
+	for key, values := range rawParams {
+		lower := strings.ToLower(key)
+		if _, ok := allowedDSNParams[lower]; !ok {
+			return "", nil, fmt.Errorf("unsupported DSN parameter: %q", key)
+		}
+		if len(values) != 1 || params.Has(lower) {
+			return "", nil, fmt.Errorf("duplicate DSN parameter: %q", key)
+		}
+		params.Set(lower, values[0])
+	}
+	return parts[0], params, nil
 }
 
 func (c *Connector) GetDB() *sql.DB {

@@ -246,6 +246,28 @@ func TestGetColumnMetadata(t *testing.T) {
 		}
 	})
 
+	t.Run("sql injection in identifiers is treated literally", func(t *testing.T) {
+		_, err := db.Exec(`CREATE TABLE test_sqli (id INTEGER)`)
+		if err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+		defer db.Exec("DROP TABLE test_sqli")
+
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("failed to get connection: %v", err)
+		}
+		defer conn.Close()
+
+		columns, err := GetColumnMetadata(ctx, conn, "memory", "main", "' OR '1'='1")
+		if err != nil {
+			t.Fatalf("GetColumnMetadata returned error on quote-containing table name: %v", err)
+		}
+		if len(columns) != 0 {
+			t.Fatalf("expected 0 columns for injected identifier, got %d", len(columns))
+		}
+	})
+
 	t.Run("empty table", func(t *testing.T) {
 		_, err := db.Exec(`CREATE TABLE test_empty_meta (id INTEGER)`)
 		if err != nil {

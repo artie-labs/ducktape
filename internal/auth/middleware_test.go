@@ -113,17 +113,51 @@ func TestMiddleware(t *testing.T) {
 			t.Fatalf("expected 200, got %d", rec.Code)
 		}
 	}
+
+	{
+		// Required mode accepts matching token with case-insensitive Bearer scheme (RFC 7235).
+		h := Middleware(Config{Token: "test-secret", Required: true}, okHandler)
+		req := httptest.NewRequest(http.MethodPost, "/execute", nil)
+		req.Header.Set("Authorization", "bearer test-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+	}
 }
 
 func TestConfigFromEnv(t *testing.T) {
-	t.Setenv(EnvAuthToken, "  tok-123  ")
-	t.Setenv(EnvAuthRequired, "TRUE")
+	t.Run("trims token and parses TRUE", func(t *testing.T) {
+		t.Setenv(EnvAuthToken, "  tok-123  ")
+		t.Setenv(EnvAuthRequired, "TRUE")
 
-	cfg := ConfigFromEnv()
-	if cfg.Token != "tok-123" {
-		t.Fatalf("expected trimmed token, got %q", cfg.Token)
-	}
-	if !cfg.Required {
-		t.Fatal("expected Required=true")
-	}
+		cfg := ConfigFromEnv()
+		if cfg.Token != "tok-123" {
+			t.Fatalf("expected trimmed token, got %q", cfg.Token)
+		}
+		if !cfg.Required {
+			t.Fatal("expected Required=true")
+		}
+	})
+
+	t.Run("parses numeric bool", func(t *testing.T) {
+		t.Setenv(EnvAuthToken, "tok-123")
+		t.Setenv(EnvAuthRequired, "1")
+
+		cfg := ConfigFromEnv()
+		if !cfg.Required {
+			t.Fatal("expected Required=true for 1")
+		}
+	})
+
+	t.Run("invalid bool defaults to false", func(t *testing.T) {
+		t.Setenv(EnvAuthToken, "tok-123")
+		t.Setenv(EnvAuthRequired, "notabool")
+
+		cfg := ConfigFromEnv()
+		if cfg.Required {
+			t.Fatal("expected Required=false for invalid value")
+		}
+	})
 }

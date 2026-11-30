@@ -55,13 +55,13 @@ type ColumnMetadata struct {
 }
 
 func GetColumnMetadata(ctx context.Context, conn *sql.Conn, database, schema, table string) ([]ColumnMetadata, error) {
-	query := fmt.Sprintf(`
+	const query = `
 		SELECT column_name, data_type
 		FROM information_schema.columns
-		WHERE table_catalog = '%s' AND table_schema = '%s' AND table_name = '%s'
-		ORDER BY ordinal_position`, database, schema, table)
+		WHERE table_catalog = ? AND table_schema = ? AND table_name = ?
+		ORDER BY ordinal_position`
 
-	rows, err := conn.QueryContext(ctx, query)
+	rows, err := conn.QueryContext(ctx, query, database, schema, table)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query column metadata: %w", err)
 	}
