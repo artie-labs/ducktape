@@ -211,3 +211,86 @@ func TestCheckZerobus(t *testing.T) {
 		}
 	}
 }
+
+func TestClientWithAuthToken(t *testing.T) {
+	{
+		var gotHeaders []string
+		server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			gotHeaders = append(gotHeaders, r.Header.Get("Authorization"))
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("{}"))
+		})
+
+		client := NewClient(server.URL, WithAuthToken("test-token"))
+
+		if err := client.Ping(t.Context(), "dsn"); err != nil {
+			t.Fatalf("Ping failed: %v", err)
+		}
+		if _, err := client.Execute(
+			t.Context(),
+			ExecuteRequest{},
+			"dsn",
+			func(r ExecuteRequest) ([]byte, error) { return json.Marshal(r) },
+			func(b []byte) (*ExecuteResponse, error) { return &ExecuteResponse{}, nil },
+		); err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if _, err := client.Query(
+			t.Context(),
+			QueryRequest{},
+			"dsn",
+			func(r QueryRequest) ([]byte, error) { return json.Marshal(r) },
+			func(b []byte) (*QueryResponse, error) { return &QueryResponse{}, nil },
+		); err != nil {
+			t.Fatalf("Query failed: %v", err)
+		}
+		if _, err := client.Append(
+			t.Context(),
+			"dsn",
+			"db",
+			"schema",
+			"table",
+			func(yield func(RowMessageResult) bool) {},
+			marshalRow,
+			func(b []byte) (*AppendResponse, error) { return &AppendResponse{}, nil },
+		); err != nil {
+			t.Fatalf("Append failed: %v", err)
+		}
+		if _, err := client.AppendZerobusArrow(
+			t.Context(),
+			ZerobusTarget{Table: "c.s.t"},
+			func(yield func([]byte, error) bool) {},
+			func(b []byte) (*AppendResponse, error) { return &AppendResponse{}, nil },
+		); err != nil {
+			t.Fatalf("AppendZerobusArrow failed: %v", err)
+		}
+		if err := client.CheckZerobus(t.Context(), ZerobusTarget{Table: "c.s.t"}); err != nil {
+			t.Fatalf("CheckZerobus failed: %v", err)
+		}
+
+		if len(gotHeaders) != 6 {
+			t.Fatalf("expected 6 requests, got %d", len(gotHeaders))
+		}
+		for i, h := range gotHeaders {
+			if h != "Bearer test-token" {
+				t.Fatalf("request %d: expected Authorization='Bearer test-token', got %q", i, h)
+			}
+		}
+	}
+
+	{
+		// Without WithAuthToken, Authorization header is omitted.
+		var gotAuth string
+		server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusOK)
+		})
+		if err := NewClient(server.URL).Ping(t.Context(), "dsn"); err != nil {
+			t.Fatalf("Ping failed: %v", err)
+		}
+		if gotAuth != "" {
+			t.Fatalf("expected empty Authorization header, got %q", gotAuth)
+		}
+	}
+}

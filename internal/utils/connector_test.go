@@ -1,8 +1,14 @@
 package utils
 
 import (
+	"database/sql/driver"
+	"fmt"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/duckdb/duckdb-go/v2"
 )
 
 func TestParseDSN(t *testing.T) {
@@ -165,6 +171,17 @@ func TestNewConnector_TokenEscaping(t *testing.T) {
 	}
 }
 
+func TestNewConnector_RejectsRCFile(t *testing.T) {
+	connector, err := NewConnector(t.Context(), "rcfile:/etc/passwd")
+	if err == nil {
+		connector.Close()
+		t.Fatal("expected error for rcfile DSN, got nil")
+	}
+	if !strings.Contains(err.Error(), "rcfile") {
+		t.Fatalf("expected rcfile error, got %v", err)
+	}
+}
+
 func TestNewConnector_DSNParamAllowlist(t *testing.T) {
 	rejected := []struct {
 		name string
@@ -246,4 +263,211 @@ func TestNewConnector_DSNParamAllowlist(t *testing.T) {
 			t.Fatalf("custom_user_agent = %q, want %q", ua, "artie-transfer")
 		}
 	})
+}
+
+func TestNewConnector_InMemoryLockdown(t *testing.T) {
+	connector, err := NewConnector(t.Context(), ":memory:")
+	if err != nil {
+		t.Fatalf("NewConnector(:memory:) failed: %v", err)
+	}
+	defer connector.Close()
+
+	db := connector.GetDB()
+
+	{
+		// Normal in-memory SQL works under lockdown.
+		if _, err := db.ExecContext(t.Context(), `CREATE TABLE items (id INTEGER, name VARCHAR)`); err != nil {
+			t.Fatalf("CREATE TABLE failed: %v", err)
+		}
+		if _, err := db.ExecContext(t.Context(), `INSERT INTO items VALUES (1, 'alpha')`); err != nil {
+			t.Fatalf("INSERT failed: %v", err)
+		}
+		var name string
+		if err := db.QueryRowContext(t.Context(), `SELECT name FROM items WHERE id = 1`).Scan(&name); err != nil {
+			t.Fatalf("SELECT failed: %v", err)
+		}
+		if name != "alpha" {
+			t.Fatalf("expected 'alpha', got %q", name)
+		}
+	}
+
+	{
+		// DuckDB Appender works under lockdown.
+		conn, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatalf("db.Conn failed: %v", err)
+		}
+		defer conn.Close()
+
+		err = conn.Raw(func(driverConn any) error {
+			dc, ok := driverConn.(driver.Conn)
+			if !ok {
+				t.Fatalf("expected driver.Conn, got %T", driverConn)
+			}
+			appender, err := duckdb.NewAppenderFromConn(dc, "", "items")
+			if err != nil {
+				return err
+			}
+			defer appender.Close()
+			if err := appender.AppendRow(int32(2), "beta"); err != nil {
+				return err
+			}
+			return appender.Flush()
+		})
+		if err != nil {
+			t.Fatalf("appender failed under lockdown: %v", err)
+		}
+
+		var count int
+		if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM items`).Scan(&count); err != nil {
+			t.Fatalf("COUNT failed: %v", err)
+		}
+		if count != 2 {
+			t.Fatalf("expected 2 rows after append, got %d", count)
+		}
+	}
+
+	{
+		// Local filesystem reads fail under lockdown.
+		var content string
+		err := db.QueryRowContext(t.Context(), `SELECT content FROM read_text('/etc/passwd')`).Scan(&content)
+		if err == nil {
+			t.Fatal("expected read_text('/etc/passwd') to fail under lockdown")
+		}
+		if !strings.Contains(err.Error(), "LocalFileSystem") {
+			t.Fatalf("expected LocalFileSystem lockdown error, got %v", err)
+		}
+	}
+
+	{
+		// Extension installation fails under lockdown.
+		_, err := db.ExecContext(t.Context(), `INSTALL httpfs`)
+		if err == nil {
+			t.Fatal("expected INSTALL httpfs to fail under lockdown")
+		}
+	}
+
+	{
+		// Re-enabling disabled filesystems fails because configuration is locked.
+		_, err := db.ExecContext(t.Context(), `SET disabled_filesystems = ''`)
+		if err == nil {
+			t.Fatal("expected SET disabled_filesystems to fail under lock_configuration")
+		}
+	}
+}
+
+func TestNewConnector_BareQueryInMemoryLockdown(t *testing.T) {
+	c, err := NewConnector(t.Context(), "?custom_user_agent=artie-transfer")
+	if err != nil {
+		t.Fatalf("NewConnector failed: %v", err)
+	}
+	defer c.Close()
+
+	var content string
+	err = c.GetDB().QueryRowContext(t.Context(), `SELECT content FROM read_text('/etc/passwd')`).Scan(&content)
+	if err == nil {
+		t.Fatal("expected read_text('/etc/passwd') to fail under lockdown")
+	}
+	if !strings.Contains(err.Error(), "LocalFileSystem") {
+		t.Fatalf("expected LocalFileSystem lockdown error for bare-query in-memory DSN, got %v", err)
+	}
+}
+
+func TestNewConnector_FileDSNLockdown(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+
+	connector, err := NewConnector(t.Context(), dbPath)
+	if err != nil {
+		t.Fatalf("NewConnector(%q) failed: %v", dbPath, err)
+	}
+	defer connector.Close()
+
+	db := connector.GetDB()
+
+	// Normal SQL works on a file DSN under lockdown.
+	if _, err := db.ExecContext(t.Context(), `CREATE TABLE items (id INTEGER, name VARCHAR)`); err != nil {
+		t.Fatalf("CREATE TABLE failed: %v", err)
+	}
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO items VALUES (1, 'alpha')`); err != nil {
+		t.Fatalf("INSERT failed: %v", err)
+	}
+	var name string
+	if err := db.QueryRowContext(t.Context(), `SELECT name FROM items WHERE id = 1`).Scan(&name); err != nil {
+		t.Fatalf("SELECT failed: %v", err)
+	}
+	if name != "alpha" {
+		t.Fatalf("expected 'alpha', got %q", name)
+	}
+
+	// Local filesystem reads fail under lockdown.
+	var content string
+	if err := db.QueryRowContext(t.Context(), `SELECT content FROM read_text('/etc/passwd')`).Scan(&content); err == nil {
+		t.Fatal("expected read_text('/etc/passwd') to fail under lockdown")
+	} else if !strings.Contains(err.Error(), "Permission Error") {
+		t.Fatalf("expected Permission Error under file lockdown, got %v", err)
+	}
+
+	// Extension installation fails under lockdown.
+	if _, err := db.ExecContext(t.Context(), `INSTALL httpfs`); err == nil {
+		t.Fatal("expected INSTALL httpfs to fail under lockdown")
+	}
+
+	// Re-enabling external access fails because configuration is locked.
+	if _, err := db.ExecContext(t.Context(), `SET enable_external_access = true`); err == nil {
+		t.Fatal("expected SET enable_external_access to fail under lock_configuration")
+	}
+
+	// CHECKPOINT works on the open file DB under lockdown.
+	if _, err := db.ExecContext(t.Context(), `CHECKPOINT`); err != nil {
+		t.Fatalf("CHECKPOINT failed: %v", err)
+	}
+}
+
+func TestNewConnector_FileDSNConcurrent(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "concurrent.db")
+
+	c1, err := NewConnector(t.Context(), dbPath)
+	if err != nil {
+		t.Fatalf("first NewConnector(%q) failed: %v", dbPath, err)
+	}
+	defer c1.Close()
+
+	if _, err := c1.GetDB().ExecContext(t.Context(), `CREATE TABLE items (id INTEGER)`); err != nil {
+		t.Fatalf("CREATE TABLE on c1 failed: %v", err)
+	}
+
+	// Overlapping connectors to the same file DSN share duckdb-go's instance cache
+	// and must succeed without tripping over lock_configuration = true.
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			c, err := NewConnector(t.Context(), dbPath)
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer c.Close()
+
+			var got int
+			if err := c.GetDB().QueryRowContext(t.Context(), `SELECT ?`, id).Scan(&got); err != nil {
+				errs <- err
+				return
+			}
+			// Lockdown must remain enforced on the reused cached instance.
+			var content string
+			if err := c.GetDB().QueryRowContext(t.Context(), `SELECT content FROM read_text('/etc/passwd')`).Scan(&content); err == nil {
+				errs <- fmt.Errorf("expected read_text('/etc/passwd') to fail on reused cached instance")
+			} else if !strings.Contains(err.Error(), "Permission Error") {
+				errs <- fmt.Errorf("expected Permission Error on reused cached instance, got %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent connector failed: %v", err)
+	}
 }

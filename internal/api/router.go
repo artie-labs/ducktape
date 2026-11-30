@@ -11,6 +11,7 @@ import (
 	jsoniter "github.com/json-iterator/go"
 
 	"github.com/artie-labs/ducktape/api/pkg/ducktape"
+	"github.com/artie-labs/ducktape/internal/auth"
 )
 
 var json = jsoniter.ConfigCompatibleWithStandardLibrary
@@ -42,12 +43,19 @@ func RegisterHealthCheckRoutes(mux *http.ServeMux) {
 }
 
 func RegisterApiRoutes(mux *http.ServeMux) {
-	mux.HandleFunc(fmt.Sprintf("POST %s", ducktape.ExecuteRoute), handleExecute)
-	mux.HandleFunc(fmt.Sprintf("POST %s", ducktape.QueryRoute), handleQuery)
-	mux.HandleFunc(fmt.Sprintf("POST %s", ducktape.AppendRoute), handleAppend)
-	mux.HandleFunc(fmt.Sprintf("POST %s", ducktape.ZerobusAppendArrowRoute), handleZerobusAppendArrow)
-	mux.HandleFunc(fmt.Sprintf("POST %s", ducktape.ZerobusCheckRoute), handleZerobusCheck)
-	mux.HandleFunc(fmt.Sprintf("GET %s", ducktape.PingRoute), handlePing)
+	RegisterApiRoutesWithAuth(mux, auth.ConfigFromEnv())
+}
+
+func RegisterApiRoutesWithAuth(mux *http.ServeMux, authCfg auth.Config) {
+	wrap := func(h http.HandlerFunc) http.Handler {
+		return auth.Middleware(authCfg, h)
+	}
+	mux.Handle(fmt.Sprintf("POST %s", ducktape.ExecuteRoute), wrap(handleExecute))
+	mux.Handle(fmt.Sprintf("POST %s", ducktape.QueryRoute), wrap(handleQuery))
+	mux.Handle(fmt.Sprintf("POST %s", ducktape.AppendRoute), wrap(handleAppend))
+	mux.Handle(fmt.Sprintf("POST %s", ducktape.ZerobusAppendArrowRoute), wrap(handleZerobusAppendArrow))
+	mux.Handle(fmt.Sprintf("POST %s", ducktape.ZerobusCheckRoute), wrap(handleZerobusCheck))
+	mux.Handle(fmt.Sprintf("GET %s", ducktape.PingRoute), wrap(handlePing))
 }
 
 func getRequestBody[T any](w http.ResponseWriter, r *http.Request) (T, error) {

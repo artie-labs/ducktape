@@ -9,8 +9,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
-	"os"
-	"log/slog"
+	"sync"
 
 	"github.com/duckdb/duckdb-go/v2"
 )
@@ -23,6 +22,32 @@ var allowedDSNParams = map[string]struct{}{
 	"custom_user_agent":                     {},
 }
 
+var lockdownQueries = []string{
+	`SET disabled_filesystems = 'LocalFileSystem'`,
+	`SET allowed_paths = []`,
+	`SET autoinstall_known_extensions = false`,
+	`SET autoload_known_extensions = false`,
+	`SET allow_community_extensions = false`,
+	`SET lock_configuration = true`,
+}
+
+// fileLockdownQueries hardens file-backed DuckDB connections without disabling
+// LocalFileSystem, which DuckDB still needs to commit WAL/database writes.
+var fileLockdownQueries = []string{
+	`SET allowed_directories = []`,
+	`SET allowed_paths = []`,
+	`SET enable_external_access = false`,
+	`SET autoinstall_known_extensions = false`,
+	`SET autoload_known_extensions = false`,
+	`SET allow_community_extensions = false`,
+	`SET lock_configuration = true`,
+}
+
+// ponytail: single mutex serializes microsecond-scale lockdown checks across
+// concurrent connectors sharing duckdb-go's instance cache; switch to a
+// per-path mutex map if high-concurrency cached-DSN churn ever shows contention.
+var lockdownMu sync.Mutex
+
 type Connector struct {
 	connector *duckdb.Connector
 	db        *sql.DB
@@ -30,29 +55,9 @@ type Connector struct {
 
 func NewConnector(ctx context.Context, dsn string) (*Connector, error) {
 	if strings.HasPrefix(dsn, "rcfile:") {
-		rcFilePath := strings.TrimPrefix(dsn, "rcfile:")
-		slog.Debug("using DUCKDBRC file", "path", rcFilePath)
-		
-		data, err := os.ReadFile(rcFilePath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read DUCKDBRC file %q: %w", rcFilePath, err)
-		}
-		rcFileData := string(data)
-
-		c, err := duckdb.NewConnector(":memory:", func(execer driver.ExecerContext) error {
-			_, err :=execer.ExecContext(ctx, rcFileData, nil)
-			if err != nil {
-				return err
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to create connector: %w", err)
-		}
-		return &Connector{connector: c, db: sql.OpenDB(c)}, nil
-		
+		return nil, fmt.Errorf("rcfile DSN is not supported")
 	}
-	
+
 	target, params, err := parseDSN(dsn)
 	if err != nil {
 		return nil, err
@@ -63,16 +68,24 @@ func NewConnector(ctx context.Context, dsn string) (*Connector, error) {
 		if encoded := params.Encode(); encoded != "" {
 			sanitizedDSN = fmt.Sprintf("%s?%s", target, encoded)
 		}
-		db, err := sql.Open("duckdb", sanitizedDSN)
+		inMemory := isInMemoryTarget(target)
+		var initOnce sync.Once
+		var initErr error
+		c, err := duckdb.NewConnector(sanitizedDSN, func(execer driver.ExecerContext) error {
+			initOnce.Do(func() {
+				initErr = applyLockdown(ctx, execer, inMemory)
+			})
+			return initErr
+		})
 		if err != nil {
-			return nil, fmt.Errorf("failed to open duckdb: %w", err)
+			return nil, fmt.Errorf("failed to create connector: %w", err)
 		}
-		return &Connector{db: db}, nil
-	} else if tokens[0] == "" {
-		return nil, fmt.Errorf("motherduck_token is empty")
-	} else {
-		params.Del("motherduck_token")
+		return &Connector{connector: c, db: sql.OpenDB(c)}, nil
 	}
+	if tokens[0] == "" {
+		return nil, fmt.Errorf("motherduck_token is empty")
+	}
+	params.Del("motherduck_token")
 
 	targetDB := strings.TrimPrefix(target, "md:")
 
@@ -95,20 +108,25 @@ func NewConnector(ctx context.Context, dsn string) (*Connector, error) {
 		inMemoryDSN = ":memory:"
 	}
 
+	var initOnce sync.Once
+	var initErr error
 	c, err := duckdb.NewConnector(inMemoryDSN, func(execer driver.ExecerContext) error {
-		bootQueries := []string{
-			`INSTALL motherduck`,
-			`LOAD motherduck`,
-			fmt.Sprintf("SET motherduck_token='%s'", escapeSQLString(tokens[0])),
+		initOnce.Do(func() {
+			bootQueries := []string{
+				`INSTALL motherduck`,
+				`LOAD motherduck`,
+				fmt.Sprintf("SET motherduck_token='%s'", escapeSQLString(tokens[0])),
+			}
+			bootQueries = append(bootQueries, mdSettings...)
+			bootQueries = append(bootQueries, `ATTACH 'md:'`)
+			bootQueries = append(bootQueries, lockdownQueries...)
+			initErr = execQueries(ctx, execer, bootQueries)
+		})
+		if initErr != nil {
+			return initErr
 		}
-		bootQueries = append(bootQueries, mdSettings...)
-		bootQueries = append(bootQueries, `ATTACH 'md:'`)
 		if targetDB != "" {
-			bootQueries = append(bootQueries, fmt.Sprintf("USE '%s'", escapeSQLString(targetDB)))
-		}
-		for _, query := range bootQueries {
-			_, err := execer.ExecContext(ctx, query, nil)
-			if err != nil {
+			if _, err := execer.ExecContext(ctx, fmt.Sprintf("USE '%s'", escapeSQLString(targetDB)), nil); err != nil {
 				return err
 			}
 		}
@@ -118,6 +136,51 @@ func NewConnector(ctx context.Context, dsn string) (*Connector, error) {
 		return nil, fmt.Errorf("failed to create connector: %w", err)
 	}
 	return &Connector{connector: c, db: sql.OpenDB(c)}, nil
+}
+
+func isInMemoryTarget(target string) bool {
+	return target == "" || strings.HasPrefix(target, ":memory:")
+}
+
+func applyLockdown(ctx context.Context, execer driver.ExecerContext, inMemory bool) error {
+	lockdownMu.Lock()
+	defer lockdownMu.Unlock()
+
+	if isConfigLocked(ctx, execer) {
+		return nil
+	}
+	if inMemory {
+		return execQueries(ctx, execer, lockdownQueries)
+	}
+	return execQueries(ctx, execer, fileLockdownQueries)
+}
+
+func isConfigLocked(ctx context.Context, execer driver.ExecerContext) bool {
+	queryer, ok := execer.(driver.QueryerContext)
+	if !ok {
+		return false
+	}
+	rows, err := queryer.QueryContext(ctx, `SELECT COUNT(*) FROM duckdb_settings() WHERE name = 'lock_configuration' AND value = 'true'`, nil)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+
+	vals := make([]driver.Value, 1)
+	if err := rows.Next(vals); err != nil {
+		return false
+	}
+	count, ok := vals[0].(int64)
+	return ok && count == 1
+}
+
+func execQueries(ctx context.Context, execer driver.ExecerContext, queries []string) error {
+	for _, query := range queries {
+		if _, err := execer.ExecContext(ctx, query, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func escapeSQLString(s string) string {
