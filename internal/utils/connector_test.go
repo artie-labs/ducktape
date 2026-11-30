@@ -2,8 +2,10 @@ package utils
 
 import (
 	"database/sql/driver"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/duckdb/duckdb-go/v2"
@@ -277,5 +279,80 @@ func TestNewConnector_FileDSNLockdown(t *testing.T) {
 	// CHECKPOINT works on the open file DB under lockdown.
 	if _, err := db.ExecContext(t.Context(), `CHECKPOINT`); err != nil {
 		t.Fatalf("CHECKPOINT failed: %v", err)
+	}
+}
+
+func TestNewConnector_FileDSNConcurrent(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "concurrent.db")
+
+	c1, err := NewConnector(t.Context(), dbPath)
+	if err != nil {
+		t.Fatalf("first NewConnector(%q) failed: %v", dbPath, err)
+	}
+	defer c1.Close()
+
+	if _, err := c1.GetDB().ExecContext(t.Context(), `CREATE TABLE items (id INTEGER)`); err != nil {
+		t.Fatalf("CREATE TABLE on c1 failed: %v", err)
+	}
+
+	// Overlapping connectors to the same file DSN share duckdb-go's instance cache
+	// and must succeed without tripping over lock_configuration = true.
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			c, err := NewConnector(t.Context(), dbPath)
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer c.Close()
+
+			var got int
+			if err := c.GetDB().QueryRowContext(t.Context(), `SELECT ?`, id).Scan(&got); err != nil {
+				errs <- err
+				return
+			}
+			// Lockdown must remain enforced on the reused cached instance.
+			var content string
+			if err := c.GetDB().QueryRowContext(t.Context(), `SELECT read_text('/etc/passwd')`).Scan(&content); err == nil {
+				errs <- fmt.Errorf("expected read_text('/etc/passwd') to fail on reused cached instance")
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent connector failed: %v", err)
+	}
+}
+
+func TestNewConnector_FileDSNParamBypassBlocked(t *testing.T) {
+	{
+		// DSN query params cannot pre-allow host directories or paths past lockdown.
+		dbPath := filepath.Join(t.TempDir(), "allowed_paths.db") + "?allowed_paths=/etc/passwd"
+		c, err := NewConnector(t.Context(), dbPath)
+		if err == nil {
+			defer c.Close()
+			var content string
+			if qErr := c.GetDB().QueryRowContext(t.Context(), `SELECT read_text('/etc/passwd')`).Scan(&content); qErr == nil {
+				t.Fatal("expected read_text('/etc/passwd') to fail despite allowed_paths DSN param")
+			}
+		}
+	}
+
+	{
+		// Pre-locking config via DSN param without lockdown settings must not bypass lockdown.
+		dbPath := filepath.Join(t.TempDir(), "prelocked.db") + "?lock_configuration=true"
+		c, err := NewConnector(t.Context(), dbPath)
+		if err == nil {
+			defer c.Close()
+			var one int
+			if qErr := c.GetDB().QueryRowContext(t.Context(), `SELECT 1`).Scan(&one); qErr == nil {
+				t.Fatal("expected pre-locked file DSN without lockdown settings to fail")
+			}
+		}
 	}
 }

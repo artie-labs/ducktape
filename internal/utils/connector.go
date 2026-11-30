@@ -31,12 +31,19 @@ var lockdownQueries = []string{
 // fileLockdownQueries hardens file-backed DuckDB connections without disabling
 // LocalFileSystem, which DuckDB still needs to commit WAL/database writes.
 var fileLockdownQueries = []string{
+	`SET allowed_directories = []`,
+	`SET allowed_paths = []`,
 	`SET enable_external_access = false`,
 	`SET autoinstall_known_extensions = false`,
 	`SET autoload_known_extensions = false`,
 	`SET allow_community_extensions = false`,
 	`SET lock_configuration = true`,
 }
+
+// ponytail: single mutex serializes microsecond-scale file-DSN lockdown checks
+// across concurrent connectors sharing duckdb-go's instance cache; switch to a
+// per-path mutex map if high-concurrency file-DSN churn ever shows contention.
+var fileLockdownMu sync.Mutex
 
 type Connector struct {
 	connector *duckdb.Connector
@@ -51,15 +58,16 @@ func NewConnector(ctx context.Context, dsn string) (*Connector, error) {
 	target, params := parseDSN(dsn)
 	tokens, hasToken := params["motherduck_token"]
 	if !hasToken {
-		queries := fileLockdownQueries
-		if isInMemoryDSN(dsn) {
-			queries = lockdownQueries
-		}
+		inMemory := isInMemoryDSN(dsn)
 		var initOnce sync.Once
 		var initErr error
 		c, err := duckdb.NewConnector(dsn, func(execer driver.ExecerContext) error {
 			initOnce.Do(func() {
-				initErr = execQueries(ctx, execer, queries)
+				if inMemory {
+					initErr = execQueries(ctx, execer, lockdownQueries)
+				} else {
+					initErr = applyFileLockdown(ctx, execer)
+				}
 			})
 			return initErr
 		})
@@ -132,6 +140,40 @@ func isInMemoryDSN(dsn string) bool {
 		return true
 	}
 	return strings.HasPrefix(dsn, ":memory:")
+}
+
+func applyFileLockdown(ctx context.Context, execer driver.ExecerContext) error {
+	fileLockdownMu.Lock()
+	defer fileLockdownMu.Unlock()
+
+	if isFileLockedDown(ctx, execer) {
+		return nil
+	}
+	return execQueries(ctx, execer, fileLockdownQueries)
+}
+
+func isFileLockedDown(ctx context.Context, execer driver.ExecerContext) bool {
+	queryer, ok := execer.(driver.QueryerContext)
+	if !ok {
+		return false
+	}
+	rows, err := queryer.QueryContext(ctx, `SELECT COUNT(*) FROM duckdb_settings() WHERE
+		(name = 'lock_configuration' AND value = 'true')
+		OR (name = 'enable_external_access' AND value = 'false')
+		OR (name = 'autoinstall_known_extensions' AND value = 'false')
+		OR (name = 'autoload_known_extensions' AND value = 'false')
+		OR (name = 'allow_community_extensions' AND value = 'false')`, nil)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+
+	vals := make([]driver.Value, 1)
+	if err := rows.Next(vals); err != nil {
+		return false
+	}
+	count, ok := vals[0].(int64)
+	return ok && count == 5
 }
 
 func execQueries(ctx context.Context, execer driver.ExecerContext, queries []string) error {
