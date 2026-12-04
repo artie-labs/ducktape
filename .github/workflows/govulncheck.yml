@@ -1,0 +1,46 @@
+# Weekly govulncheck, uploaded to code scanning. Replaces the detection half of Tusk Loop 3 (govulncheck-bump);
+# Dependabot opens the module bump PRs, and a Go standard library finding means raising the toolchain line in go.mod.
+# This repo is public, so findings go to the Security tab (write access needed to list them), never to issues.
+# Alerts close by themselves once a later run no longer reports them.
+name: govulncheck
+
+on:
+  schedule:
+    - cron: "0 17 * * 0" # Sundays 09:00 PST
+  workflow_dispatch:
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      matrix:
+        module: [".", "api"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache: false
+
+      # Same as go.yml: Go refuses to load zerobus-sdk's prebuilt archives until their bitcode is stripped.
+      - name: Strip zerobus bitcode
+        run: sh scripts/strip-zerobus-lto.sh
+
+      - name: Run govulncheck
+        working-directory: ${{ matrix.module }}
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -format sarif ./... > "$RUNNER_TEMP/all.sarif"
+          # Keep only vulnerable code that is called (level error). Imported or required-only hits duplicate Dependabot alerts.
+          jq '.runs[].results |= map(select(.level == "error"))' "$RUNNER_TEMP/all.sarif" > "$RUNNER_TEMP/govulncheck.sarif"
+
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/govulncheck.sarif
+          category: govulncheck-${{ matrix.module }}
