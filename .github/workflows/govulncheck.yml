@@ -37,8 +37,15 @@ jobs:
         working-directory: ${{ matrix.module }}
         run: |
           go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -format sarif ./... > "$RUNNER_TEMP/all.sarif"
-          # Keep only vulnerable code that is called (level error). Imported or required-only hits duplicate Dependabot alerts.
-          jq '.runs[].results |= map(select(.level == "error"))' "$RUNNER_TEMP/all.sarif" > "$RUNNER_TEMP/govulncheck.sarif"
+          # Keep only vulnerable code that is called (level error), like govulncheck's text output: imported or
+          # required-only module hits duplicate Dependabot alerts, and imported-only stdlib hits are dropped on purpose.
+          # Dedupe tags and stacks: govulncheck repeats some (golang/go#75890, #81953) and code scanning rejects them.
+          # Paths are relative to the module; prefix its directory, since code scanning reads them from the repo root.
+          jq --arg dir "$(git rev-parse --show-prefix)" '
+            .runs[] |= (.results |= map(select(.level == "error") | if .stacks then .stacks |= unique else . end)
+              | .tool.driver.rules[]? |= (if .properties.tags then .properties.tags |= unique else . end))
+            | walk(if type == "object" and .uriBaseId == "%SRCROOT%" then .uri = $dir + .uri else . end)
+          ' "$RUNNER_TEMP/all.sarif" > "$RUNNER_TEMP/govulncheck.sarif"
 
       - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
