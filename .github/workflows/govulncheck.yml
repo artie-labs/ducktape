@@ -1,12 +1,12 @@
 # Weekly govulncheck, uploaded to code scanning. Replaces the detection half of Tusk Loop 3 (govulncheck-bump);
-# Dependabot opens the module bump PRs, and a Go standard library finding means raising the toolchain line in go.mod.
+# Dependabot opens the module bump PRs, and a Go standard library finding means raising the Go version in go.mod.
 # This repo is public, so findings go to the Security tab (write access needed to list them), never to issues.
 # Alerts close by themselves once a later run no longer reports them.
 name: govulncheck
 
 on:
   schedule:
-    - cron: "0 17 * * 0" # Sundays 09:00 PST
+    - cron: "0 17 * * 0" # Sundays 17:00 UTC (09:00 PST, 10:00 PDT)
   workflow_dispatch:
 
 jobs:
@@ -17,6 +17,7 @@ jobs:
       contents: read
       security-events: write
     strategy:
+      fail-fast: false # one module failing must not cancel the other's scan
       matrix:
         module: [".", "api"]
     steps:
@@ -29,8 +30,10 @@ jobs:
           go-version-file: ${{ matrix.module }}/go.mod
           cache: false
 
-      # Same as go.yml: Go refuses to load zerobus-sdk's prebuilt archives until their bitcode is stripped.
+      # Same as go.yml: Go 1.27.4+ refuses to link zerobus-sdk's prebuilt archives until their bitcode is stripped.
+      # Only the root module depends on zerobus-sdk.
       - name: Strip zerobus bitcode
+        if: matrix.module == '.'
         run: sh scripts/strip-zerobus-lto.sh
 
       - name: Run govulncheck
