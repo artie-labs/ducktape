@@ -151,6 +151,10 @@ func Append(ctx context.Context, dsn string, database string, schema string, tab
 	var appenderClosed bool
 	defer func() {
 		if !appenderClosed {
+			// Close would commit the unflushed rows, possibly after the caller has cleared the table to retry.
+			if err := appender.Clear(); err != nil {
+				slog.Warn("Failed to discard unflushed rows after a failed append", slog.Any("err", err))
+			}
 			appender.Close()
 		}
 	}()

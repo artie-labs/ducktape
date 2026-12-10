@@ -3,12 +3,15 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/artie-labs/ducktape/api/pkg/ducktape"
 	_ "github.com/duckdb/duckdb-go/v2"
@@ -417,6 +420,66 @@ func TestAppend(t *testing.T) {
 		if !strings.Contains(err.Error(), "DUCKTAPE_SCANNER_BUFFER") {
 			t.Errorf("expected DUCKTAPE_SCANNER_BUFFER hint in error, got: %v", err)
 		}
+	})
+
+	t.Run("failed append commits nothing past its last flush", func(t *testing.T) {
+		countRows := func(t *testing.T, dsn, table string) int64 {
+			t.Helper()
+			result, err := Query(ctx, dsn, ducktape.QueryRequest{Query: fmt.Sprintf("SELECT COUNT(*) AS n FROM %s", table)})
+			if err != nil {
+				t.Fatalf("failed to count rows: %v", err)
+			}
+			n, ok := result[0]["n"].(int64)
+			if !ok {
+				t.Fatalf("unexpected count %#v", result[0]["n"])
+			}
+			return n
+		}
+		createTable := func(t *testing.T, dsn, table string) {
+			t.Helper()
+			t.Cleanup(func() { os.Remove(dsn) })
+			if _, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+				Statements: []ducktape.ExecuteStatement{{Query: fmt.Sprintf("CREATE TABLE %s (id INTEGER, name VARCHAR)", table)}},
+			}); err != nil {
+				t.Fatalf("failed to create table: %v", err)
+			}
+		}
+
+		t.Run("bad row before any flush", func(t *testing.T) {
+			dsn, table := "test_append_discard_bad_row.db", "test_append_discard_bad_row"
+			createTable(t, dsn, table)
+
+			ndjson := `{"rv":[1,"a"]}
+{"rv":[2,"b"]}
+{invalid json}`
+			if _, _, err := Append(ctx, dsn, table, "main", table, strings.NewReader(ndjson)); err == nil {
+				t.Fatal("expected an error for invalid JSON")
+			}
+			if n := countRows(t, dsn, table); n != 0 {
+				t.Errorf("expected the unflushed rows to be discarded, got %d rows", n)
+			}
+		})
+
+		t.Run("stream breaks after a flush", func(t *testing.T) {
+			dsn, table := "test_append_discard_after_flush.db", "test_append_discard_after_flush"
+			createTable(t, dsn, table)
+
+			orig := flushInterval
+			flushInterval = 2
+			t.Cleanup(func() { flushInterval = orig })
+
+			// Row 3 is still buffered when the body fails.
+			body := io.MultiReader(
+				strings.NewReader("{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n{\"rv\":[3,\"c\"]}\n"),
+				iotest.ErrReader(errors.New("client went away")),
+			)
+			if _, _, err := Append(ctx, dsn, table, "main", table, body); err == nil {
+				t.Fatal("expected an error for the broken stream")
+			}
+			if n := countRows(t, dsn, table); n != 2 {
+				t.Errorf("expected only the 2 flushed rows, got %d rows", n)
+			}
+		})
 	})
 
 	t.Run("invalid JSON", func(t *testing.T) {
