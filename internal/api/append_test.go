@@ -468,7 +468,7 @@ func TestAppend(t *testing.T) {
 			flushInterval = 2
 			t.Cleanup(func() { flushInterval = orig })
 
-			// Rows 1 and 2 are flushed, row 3 is buffered when the body fails like a client that went away.
+			// Row 3 is still buffered when the body fails.
 			body := io.MultiReader(
 				strings.NewReader("{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n{\"rv\":[3,\"c\"]}\n"),
 				iotest.ErrReader(errors.New("client went away")),
