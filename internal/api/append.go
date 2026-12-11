@@ -51,65 +51,72 @@ func envIntDefault(key string, fallback int) int {
 	return n
 }
 
-func handleAppend(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
+// duckDBTarget is the table an append writes to.
+type duckDBTarget struct {
+	dsn      string
+	database string
+	schema   string
+	table    string
+}
+
+// parseDuckDBTarget reads and checks the X-DuckDB-* headers. On a bad request it writes the error and returns false.
+func parseDuckDBTarget(w http.ResponseWriter, r *http.Request) (duckDBTarget, bool) {
 	if r.ProtoMajor != 2 {
 		err := fmt.Errorf("HTTP/2 is required, got %s", r.Proto)
 		errMsg := err.Error()
 		handleBadRequestJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
+		return duckDBTarget{}, false
+	}
+
+	for _, header := range []string{ducktape.DuckDBConnectionStringHeader, ducktape.DuckDBDatabaseHeader, ducktape.DuckDBTableHeader} {
+		if r.Header.Get(header) == "" {
+			err := fmt.Errorf("%q header is required", header)
+			errMsg := err.Error()
+			handleBadRequestJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
+			return duckDBTarget{}, false
+		}
+	}
+
+	return duckDBTarget{
+		dsn:      r.Header.Get(ducktape.DuckDBConnectionStringHeader),
+		database: r.Header.Get(ducktape.DuckDBDatabaseHeader),
+		schema:   cmp.Or(r.Header.Get(ducktape.DuckDBSchemaHeader), "main"),
+		table:    r.Header.Get(ducktape.DuckDBTableHeader),
+	}, true
+}
+
+func handleAppend(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	target, ok := parseDuckDBTarget(w, r)
+	if !ok {
 		return
 	}
 
-	dsn := r.Header.Get(ducktape.DuckDBConnectionStringHeader)
-	if dsn == "" {
-		err := fmt.Errorf("%q header is required", ducktape.DuckDBConnectionStringHeader)
-		errMsg := err.Error()
-		handleBadRequestJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
-		return
-	}
-
-	database := r.Header.Get(ducktape.DuckDBDatabaseHeader)
-	if database == "" {
-		err := fmt.Errorf("%q header is required", ducktape.DuckDBDatabaseHeader)
-		errMsg := err.Error()
-		handleBadRequestJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
-		return
-	}
-
-	schema := cmp.Or(r.Header.Get(ducktape.DuckDBSchemaHeader), "main")
-
-	table := r.Header.Get(ducktape.DuckDBTableHeader)
-	if table == "" {
-		err := fmt.Errorf("%q header is required", ducktape.DuckDBTableHeader)
-		errMsg := err.Error()
-		handleBadRequestJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
-		return
-	}
-
-	ctx := r.Context()
-
-	rowsAppended, bytesRead, err := Append(ctx, dsn, database, schema, table, r.Body)
+	rowsAppended, bytesRead, err := Append(r.Context(), target.dsn, target.database, target.schema, target.table, r.Body)
 	if err != nil {
 		errMsg := err.Error()
 		handleInternalServerErrorJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
 		return
 	}
+	writeAppendResponse(w, rowsAppended)
+	slog.Info(fmt.Sprintf("append complete for table %s.%s.%s", target.database, target.schema, target.table), slog.Int64("totalRowsAppended", rowsAppended), slog.Uint64("totalBytesRead", bytesRead), slog.Duration("elapsed", time.Since(start)))
+}
 
-	// Return success response
-	response := ducktape.AppendResponse{
-		RowsAppended: rowsAppended,
+func handleAppendArrow(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	target, ok := parseDuckDBTarget(w, r)
+	if !ok {
+		return
 	}
-	body, err := json.Marshal(response)
+
+	rowsAppended, bytesRead, err := AppendArrow(r.Context(), target.dsn, target.database, target.schema, target.table, r.Body)
 	if err != nil {
-		err := fmt.Errorf("failed to marshal response: %v", err)
 		errMsg := err.Error()
 		handleInternalServerErrorJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write(body)
-	slog.Info(fmt.Sprintf("append complete for table %s.%s.%s", database, schema, table), slog.Int64("totalRowsAppended", rowsAppended), slog.Uint64("totalBytesRead", bytesRead), slog.Duration("elapsed", time.Since(start)))
+	writeAppendResponse(w, rowsAppended)
+	slog.Info(fmt.Sprintf("arrow append complete for table %s.%s.%s", target.database, target.schema, target.table), slog.Int64("totalRowsAppended", rowsAppended), slog.Uint64("totalBytesRead", bytesRead), slog.Duration("elapsed", time.Since(start)))
 }
 
 func Append(ctx context.Context, dsn string, database string, schema string, table string, input io.Reader) (rowsAppended int64, bytesRead uint64, err error) {

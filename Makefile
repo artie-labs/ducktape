@@ -1,22 +1,25 @@
+# duckdb_arrow builds duckdb-go's Arrow interface, which /api/append-arrow uses.
+GO_TAGS := -tags duckdb_arrow
+
 .PHONY: setup
 setup:
 	go work init . ./api && go mod download && go mod tidy && cd api && go mod download && go mod tidy
 
 .PHONY: start
 start:
-	go run cmd/main.go
+	go run $(GO_TAGS) cmd/main.go
 
 .PHONY: debug
 debug:
-	DUCKTAPE_LOG=debug go run cmd/main.go
+	DUCKTAPE_LOG=debug go run $(GO_TAGS) cmd/main.go
 
 .PHONY: test
 test:
-	go test -count 1 ./...
+	go test $(GO_TAGS) -count 1 ./...
 
 .PHONY: bench
 bench:
-	go test -bench=. ./... -benchmem
+	go test $(GO_TAGS) -bench=. ./... -benchmem
 
 .PHONY: build
 build:

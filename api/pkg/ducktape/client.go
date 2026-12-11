@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"golang.org/x/net/http2"
 )
 
@@ -187,6 +189,57 @@ func (c *Client) Append(
 		}
 	}
 	return streamAppend(ctx, c, AppendRoute, headers, encoded, true, unmarshalFunc)
+}
+
+// AppendArrow streams the record batches in reader to the server as an Arrow IPC stream, and the server inserts them
+// into database.schema.table in one transaction: a failed append writes nothing, so it's safe to retry. reader's
+// schema must match the table's columns in number, order and name; the server casts each field to its column's type.
+// It waits for reader to finish, so reader shouldn't block. AppendArrow doesn't release reader.
+func (c *Client) AppendArrow(
+	ctx context.Context,
+	connectionString string,
+	database string,
+	schema string,
+	table string,
+	reader array.RecordReader,
+	unmarshalFunc func(r []byte) (*AppendResponse, error),
+) (*AppendResponse, error) {
+	headers := map[string]string{
+		DuckDBConnectionStringHeader: connectionString,
+		DuckDBDatabaseHeader:         database,
+		DuckDBSchemaHeader:           schema,
+		DuckDBTableHeader:            table,
+	}
+	return streamAppend(ctx, c, AppendArrowRoute, headers, arrowIPCChunks(reader), false, unmarshalFunc)
+}
+
+// arrowIPCChunks encodes reader as an Arrow IPC stream, yielding the bytes for each record batch as it's written. A
+// yielded chunk is only valid until the next one.
+func arrowIPCChunks(reader array.RecordReader) iter.Seq2[[]byte, error] {
+	return func(yield func([]byte, error) bool) {
+		var buf bytes.Buffer
+		writer := ipc.NewWriter(&buf, ipc.WithSchema(reader.Schema()))
+		for reader.Next() {
+			if err := writer.Write(reader.RecordBatch()); err != nil {
+				yield(nil, fmt.Errorf("failed to encode an arrow record batch: %w", err))
+				return
+			}
+			if !yield(buf.Bytes(), nil) {
+				return
+			}
+			buf.Reset()
+		}
+		if err := reader.Err(); err != nil {
+			yield(nil, fmt.Errorf("error in arrow record reader: %w", err))
+			return
+		}
+		// Close writes the schema when there were no batches, then the end-of-stream marker.
+		if err := writer.Close(); err != nil {
+			yield(nil, fmt.Errorf("failed to finish the arrow IPC stream: %w", err))
+			return
+		}
+		yield(buf.Bytes(), nil)
+	}
 }
 
 // ZerobusTarget is the Databricks table a Zerobus append writes to, and the service principal it writes as.

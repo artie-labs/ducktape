@@ -11,6 +11,9 @@ builds:
   - id: ducktape
     main: ./cmd/main.go
     binary: ducktape
+    flags:
+      # Builds duckdb-go's Arrow interface, which /api/append-arrow uses.
+      - -tags=duckdb_arrow
     env:
       - CGO_ENABLED=1
     goos:

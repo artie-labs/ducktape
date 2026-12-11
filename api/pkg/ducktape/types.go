@@ -6,6 +6,10 @@ const (
 	AppendRoute  = "/api/append"
 	PingRoute    = "/api/ping"
 
+	// AppendArrowRoute inserts an Arrow IPC stream (a schema, then record batches) into a DuckDB or MotherDuck table in
+	// one transaction. The schema's fields must match the table's columns in number, order and name.
+	AppendArrowRoute = "/api/append-arrow"
+
 	// ZerobusAppendArrowRoute streams an Arrow IPC stream (a schema, then record batches) into a Databricks Delta
 	// table through Zerobus's Arrow Flight path. The schema's field names and types must match the table's.
 	ZerobusAppendArrowRoute = "/api/zerobus/append-arrow"

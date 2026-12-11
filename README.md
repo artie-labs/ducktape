@@ -20,6 +20,7 @@
 Ducktape is a standalone microservice to:
 
 - **Append**: Append rows directly into DuckDB by streaming NDJSON over HTTP/2.
+- **Append Arrow**: Insert an Arrow IPC stream into DuckDB in one transaction.
 - **Query**: Fetch rows from DuckDB.
 - **Execute**: Run statements within a transaction.
 
@@ -79,7 +80,7 @@ make start
 # Or with debug logging
 make debug
 # Or manually
-PORT=8080 DUCKTAPE_LOG=debug go run cmd/main.go
+PORT=8080 DUCKTAPE_LOG=debug go run -tags duckdb_arrow cmd/main.go
 
 # Health check
 curl http://localhost:8080/health
@@ -164,6 +165,15 @@ curl -sS -X POST 'http://localhost:8080/api/query' \
 ### Append
 
 Streams NDJSON data over HTTP/2. Each line is a `RowMessage` with a `rv` (row values) array. Use the Go client for streaming large datasets.
+
+### Append Arrow
+
+`POST /api/append-arrow` takes the same `X-DuckDB-*` headers as Append and an [Arrow IPC stream](https://arrow.apache.org/docs/format/Columnar.html#ipc-streaming-format) (a schema, then record batches) as the body, over HTTP/2. In the Go client, call `AppendArrow` with an `array.RecordReader`.
+
+- The schema's fields must match the table's columns in number, order and name (case-insensitive). DuckDB casts each field to its column's type, so a string can fill a `JSON`, `DECIMAL`, `TIMESTAMP` or `UUID` column.
+- Ducktape registers the stream as a DuckDB Arrow view and inserts it with one `INSERT INTO ... SELECT`, so DuckDB reads the batches straight off the request body.
+- The whole stream is one transaction. A failed append writes nothing, so it's safe to retry. Append, by contrast, commits every `DUCKTAPE_FLUSH_BYTES`, and a failed Append leaves the rows it already flushed. Progress is logged every `DUCKTAPE_FLUSH_BYTES` read, as `arrow append progress ...` with `rowsAppended` and `bytesRead`.
+- It needs duckdb-go's Arrow interface, which is built only with `-tags duckdb_arrow`. `make`, CI and release builds set the tag. A build without it answers this route with an error.
 
 ## Configuration
 
