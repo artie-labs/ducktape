@@ -79,7 +79,7 @@ make start
 # Or with debug logging
 make debug
 # Or manually
-PORT=8080 DUCKTAPE_LOG=debug go run cmd/main.go
+PORT=8080 DUCKTAPE_LOG=debug go run -tags duckdb_arrow cmd/main.go
 
 # Health check
 curl http://localhost:8080/health

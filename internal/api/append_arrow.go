@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,17 +22,48 @@ import (
 
 var arrowViewSeq atomic.Uint64
 
+// arrowIPCEOSMarker is the 8-byte Arrow IPC stream end-of-stream marker:
+// continuation token (0xFFFFFFFF) followed by zero metadata length (0x00000000).
+var arrowIPCEOSMarker = [8]byte{0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00}
+
 type countingReader struct {
-	r io.Reader
-	n atomic.Uint64
+	r    io.Reader
+	mu   sync.Mutex
+	n    uint64
+	tail [8]byte
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	if n > 0 {
-		c.n.Add(uint64(n))
+		c.mu.Lock()
+		c.n += uint64(n)
+		chunk := p[:n]
+		if len(chunk) >= len(c.tail) {
+			copy(c.tail[:], chunk[len(chunk)-len(c.tail):])
+		} else {
+			keep := len(c.tail) - len(chunk)
+			copy(c.tail[:keep], c.tail[len(chunk):])
+			copy(c.tail[keep:], chunk)
+		}
+		c.mu.Unlock()
 	}
 	return n, err
+}
+
+func (c *countingReader) bytesRead() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
+}
+
+func (c *countingReader) hasEOSMarker() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n < uint64(len(arrowIPCEOSMarker)) {
+		return false
+	}
+	return c.tail == arrowIPCEOSMarker
 }
 
 func handleAppendArrow(w http.ResponseWriter, r *http.Request) {
@@ -59,28 +91,28 @@ func AppendArrow(ctx context.Context, dsn string, database string, schema string
 	ipcReader, err := ipc.NewReader(cr)
 	if err != nil {
 		if errors.Is(err, io.EOF) {
-			if cr.n.Load() == 0 {
+			if cr.bytesRead() == 0 {
 				return 0, 0, nil
 			}
 		}
-		return 0, cr.n.Load(), fmt.Errorf("failed to read arrow IPC stream for database %s, schema %s, table %s: %w", database, schema, table, err)
+		return 0, cr.bytesRead(), fmt.Errorf("failed to read arrow IPC stream for database %s, schema %s, table %s: %w", database, schema, table, err)
 	}
 	defer ipcReader.Release()
 
 	connector, err := utils.NewConnector(ctx, dsn)
 	if err != nil {
-		return 0, cr.n.Load(), fmt.Errorf("failed to start a SQL client for append-arrow(%q): %w", "duckdb", err)
+		return 0, cr.bytesRead(), fmt.Errorf("failed to start a SQL client for append-arrow(%q): %w", "duckdb", err)
 	}
 	defer connector.Close()
 
 	db := connector.GetDB()
 	if err = db.PingContext(ctx); err != nil {
-		return 0, cr.n.Load(), fmt.Errorf("failed to validate the DB connection for append-arrow(%q): %w", "duckdb", err)
+		return 0, cr.bytesRead(), fmt.Errorf("failed to validate the DB connection for append-arrow(%q): %w", "duckdb", err)
 	}
 
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return 0, cr.n.Load(), fmt.Errorf("failed to get a connection for append-arrow(%q): %w", "duckdb", err)
+		return 0, cr.bytesRead(), fmt.Errorf("failed to get a connection for append-arrow(%q): %w", "duckdb", err)
 	}
 	defer conn.Close()
 
@@ -96,13 +128,13 @@ func AppendArrow(ctx context.Context, dsn string, database string, schema string
 		return regErr
 	})
 	if err != nil {
-		return 0, cr.n.Load(), fmt.Errorf("failed to register arrow view for database %s, schema %s, table %s: %w", database, schema, table, err)
+		return 0, cr.bytesRead(), fmt.Errorf("failed to register arrow view for database %s, schema %s, table %s: %w", database, schema, table, err)
 	}
 	defer releaseView()
 
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, cr.n.Load(), fmt.Errorf("failed to begin transaction for %s.%s.%s: %w", database, schema, table, err)
+		return 0, cr.bytesRead(), fmt.Errorf("failed to begin transaction for %s.%s.%s: %w", database, schema, table, err)
 	}
 	defer tx.Rollback()
 
@@ -116,28 +148,34 @@ func AppendArrow(ctx context.Context, dsn string, database string, schema string
 	res, err := tx.ExecContext(ctx, insertQuery)
 	if err != nil {
 		if streamErr := ipcReader.Err(); streamErr != nil {
-			return 0, cr.n.Load(), fmt.Errorf("failed to insert arrow stream into %s.%s.%s (stream error: %v): %w", database, schema, table, streamErr, err)
+			return 0, cr.bytesRead(), fmt.Errorf("failed to insert arrow stream into %s.%s.%s (stream error: %v): %w", database, schema, table, streamErr, err)
 		}
-		return 0, cr.n.Load(), fmt.Errorf("failed to insert arrow stream into %s.%s.%s: %w", database, schema, table, err)
+		return 0, cr.bytesRead(), fmt.Errorf("failed to insert arrow stream into %s.%s.%s: %w", database, schema, table, err)
 	}
 	if streamErr := ipcReader.Err(); streamErr != nil {
-		return 0, cr.n.Load(), fmt.Errorf("arrow IPC stream error while inserting into %s.%s.%s: %w", database, schema, table, streamErr)
+		return 0, cr.bytesRead(), fmt.Errorf("arrow IPC stream error while inserting into %s.%s.%s: %w", database, schema, table, streamErr)
 	}
 
 	// Reject unexpected trailing bytes (e.g. concatenated IPC streams) so data isn't silently dropped.
 	var trail [1]byte
 	if n, _ := cr.Read(trail[:]); n > 0 {
-		return 0, cr.n.Load(), fmt.Errorf("unexpected trailing bytes after arrow IPC stream end for %s.%s.%s: send a single continuous IPC stream", database, schema, table)
+		return 0, cr.bytesRead(), fmt.Errorf("unexpected trailing bytes after arrow IPC stream end for %s.%s.%s: send a single continuous IPC stream", database, schema, table)
+	}
+
+	// arrow-go treats a clean EOF on a message boundary as a normal stream end, so require the 8-byte IPC EOS marker
+	// before committing to prevent partial loads when a sender stops early or omits ipc.Writer.Close.
+	if !cr.hasEOSMarker() {
+		return 0, cr.bytesRead(), fmt.Errorf("incomplete arrow IPC stream for %s.%s.%s: missing end-of-stream marker", database, schema, table)
 	}
 
 	rowsAppended, err := res.RowsAffected()
 	if err != nil {
-		return 0, cr.n.Load(), fmt.Errorf("failed to read rows affected for %s.%s.%s: %w", database, schema, table, err)
+		return 0, cr.bytesRead(), fmt.Errorf("failed to read rows affected for %s.%s.%s: %w", database, schema, table, err)
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, cr.n.Load(), fmt.Errorf("failed to commit arrow insert into %s.%s.%s: %w", database, schema, table, err)
+		return 0, cr.bytesRead(), fmt.Errorf("failed to commit arrow insert into %s.%s.%s: %w", database, schema, table, err)
 	}
-	return rowsAppended, cr.n.Load(), nil
+	return rowsAppended, cr.bytesRead(), nil
 }
 
 func quoteIdentifier(ident string) string {

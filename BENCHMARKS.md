@@ -96,7 +96,7 @@ Run on M2 Max Macbook Pro with 32GB RAM and 1TB SSD.
 | 64KB row size, 1M rows, 10 streams | `go run cmd/bench/main.go -dsn 'duckdb:benchmark.db' -concurrency 10 -row-size 65536` |
 
 Notes:
-- Run ducktape with `go run cmd/main.go`.
+- Run ducktape with `go run -tags duckdb_arrow cmd/main.go`.
 - Kill ducktape and start it again for every run to discard any cached connections.
 - Delete `benchmark.db` (and `benchmark.db.wal` if it exists) after every run.
 
@@ -341,7 +341,7 @@ Run with:
 
 Notes:
 - Truncate the `benchmark.main.benchmark_append` table before every run.
-- Run ducktape with `go run cmd/main.go`.
+- Run ducktape with `go run -tags duckdb_arrow cmd/main.go`.
 - Kill ducktape and start it again for every run to discard any cached connections.
 
 <details>

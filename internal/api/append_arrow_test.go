@@ -244,6 +244,37 @@ func TestAppendArrow(t *testing.T) {
 		}
 	})
 
+	t.Run("boundary-truncated stream missing EOS marker rolls back cleanly", func(t *testing.T) {
+		dsn := t.TempDir() + "/test_append_arrow_missing_eos.db"
+
+		_, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+			Statements: []ducktape.ExecuteStatement{
+				{Query: `CREATE TABLE items (id BIGINT, name VARCHAR)`},
+			},
+		})
+		if err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+
+		full := arrowStream(t, 10)
+		withoutEOS := full[:len(full)-8]
+		_, _, err = AppendArrow(ctx, dsn, "test_append_arrow_missing_eos", "main", "items", bytes.NewReader(withoutEOS))
+		if err == nil {
+			t.Fatal("expected error for stream missing EOS marker, got nil")
+		}
+		if !strings.Contains(err.Error(), "end-of-stream marker") {
+			t.Fatalf("expected end-of-stream marker error, got %v", err)
+		}
+
+		result, err := Query(ctx, dsn, ducktape.QueryRequest{Query: "SELECT COUNT(*) AS cnt FROM items"})
+		if err != nil {
+			t.Fatalf("failed to query: %v", err)
+		}
+		if result[0]["cnt"] != int64(0) {
+			t.Fatalf("expected 0 committed rows after rollback, got %v", result[0]["cnt"])
+		}
+	})
+
 	t.Run("concatenated arrow IPC streams are rejected without partial commit", func(t *testing.T) {
 		dsn := t.TempDir() + "/test_append_arrow_concat.db"
 

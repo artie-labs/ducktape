@@ -100,17 +100,20 @@ func main() {
 
 	startTime := time.Now()
 
+	var nextRowID uint64
 	for i := 0; i < *concurrency; i++ {
 		workerID := i
 		workerRows := rowsPerWorker
 		if workerID < extraRows {
 			workerRows++
 		}
+		startRowID := nextRowID
+		nextRowID += uint64(workerRows)
 		g.Go(func() error {
 			// Create a new client per worker to avoid HTTP/2 connection contention
 			workerClient := ducktape.NewClient(*ducktapeURL)
 
-			var rowIndex uint64 = uint64(workerID * rowsPerWorker)
+			rowIndex := startRowID
 			var workerRowsAppended uint64
 			generatePayload := strings.Repeat("x", *rowSize)
 			var workerBytesWritten uint64
