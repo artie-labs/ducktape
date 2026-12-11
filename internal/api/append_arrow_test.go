@@ -1,0 +1,370 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
+
+	"github.com/artie-labs/ducktape/api/pkg/ducktape"
+)
+
+func buildArrowIPC(t *testing.T, schema *arrow.Schema, batches ...func(*array.RecordBuilder)) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := ipc.NewWriter(&buf, ipc.WithSchema(schema))
+	for _, fill := range batches {
+		b := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+		fill(b)
+		rec := b.NewRecordBatch()
+		b.Release()
+		err := writer.Write(rec)
+		rec.Release()
+		if err != nil {
+			t.Fatalf("failed to write arrow record: %v", err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("failed to close arrow ipc writer: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestAppendArrow(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("basic multi-batch stream with nulls and types", func(t *testing.T) {
+		dsn := t.TempDir() + "/test_append_arrow.db"
+
+		_, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+			Statements: []ducktape.ExecuteStatement{
+				{Query: `CREATE TABLE items (id BIGINT, name VARCHAR, active BOOLEAN, created_at TIMESTAMP)`},
+			},
+		})
+		if err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+
+		ts := arrow.Timestamp(time.Date(2025, 3, 15, 14, 30, 0, 0, time.UTC).UnixMicro())
+		schema := arrow.NewSchema([]arrow.Field{
+			{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+			{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+			{Name: "active", Type: arrow.FixedWidthTypes.Boolean, Nullable: true},
+			{Name: "created_at", Type: &arrow.TimestampType{Unit: arrow.Microsecond}},
+		}, nil)
+
+		ipcData := buildArrowIPC(t, schema,
+			func(b *array.RecordBuilder) {
+				b.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2}, nil)
+				b.Field(1).(*array.StringBuilder).Append("Alice")
+				b.Field(1).(*array.StringBuilder).AppendNull()
+				b.Field(2).(*array.BooleanBuilder).AppendValues([]bool{true, false}, nil)
+				b.Field(3).(*array.TimestampBuilder).AppendValues([]arrow.Timestamp{ts, ts}, nil)
+			},
+			func(b *array.RecordBuilder) {
+				b.Field(0).(*array.Int64Builder).Append(3)
+				b.Field(1).(*array.StringBuilder).Append("Charlie")
+				b.Field(2).(*array.BooleanBuilder).AppendNull()
+				b.Field(3).(*array.TimestampBuilder).Append(ts)
+			},
+		)
+
+		rowsAppended, bytesRead, err := AppendArrow(ctx, dsn, "test_append_arrow", "main", "items", bytes.NewReader(ipcData))
+		if err != nil {
+			t.Fatalf("AppendArrow failed: %v", err)
+		}
+		if rowsAppended != 3 {
+			t.Fatalf("expected 3 rows appended, got %d", rowsAppended)
+		}
+		if bytesRead != uint64(len(ipcData)) {
+			t.Fatalf("expected %d bytes read, got %d", len(ipcData), bytesRead)
+		}
+
+		result, err := Query(ctx, dsn, ducktape.QueryRequest{
+			Query: "SELECT id, name, active FROM items ORDER BY id",
+		})
+		if err != nil {
+			t.Fatalf("failed to query: %v", err)
+		}
+		if len(result) != 3 {
+			t.Fatalf("expected 3 rows, got %d", len(result))
+		}
+		if result[0]["name"] != "Alice" {
+			t.Errorf("row 0 name = %v, want Alice", result[0]["name"])
+		}
+		if result[1]["name"] != nil {
+			t.Errorf("row 1 name = %v, want nil", result[1]["name"])
+		}
+		if result[2]["active"] != nil {
+			t.Errorf("row 2 active = %v, want nil", result[2]["active"])
+		}
+	})
+
+	t.Run("matches columns by name regardless of order", func(t *testing.T) {
+		dsn := t.TempDir() + "/test_append_arrow_byname.db"
+
+		_, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+			Statements: []ducktape.ExecuteStatement{
+				{Query: `CREATE TABLE users (id BIGINT, name VARCHAR, note VARCHAR DEFAULT 'none')`},
+			},
+		})
+		if err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+
+		schema := arrow.NewSchema([]arrow.Field{
+			{Name: "name", Type: arrow.BinaryTypes.String},
+			{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		}, nil)
+		ipcData := buildArrowIPC(t, schema, func(b *array.RecordBuilder) {
+			b.Field(0).(*array.StringBuilder).Append("Bob")
+			b.Field(1).(*array.Int64Builder).Append(42)
+		})
+
+		rowsAppended, _, err := AppendArrow(ctx, dsn, "test_append_arrow_byname", "main", "users", bytes.NewReader(ipcData))
+		if err != nil {
+			t.Fatalf("AppendArrow failed: %v", err)
+		}
+		if rowsAppended != 1 {
+			t.Fatalf("expected 1 row appended, got %d", rowsAppended)
+		}
+
+		result, err := Query(ctx, dsn, ducktape.QueryRequest{
+			Query: "SELECT id, name, note FROM users",
+		})
+		if err != nil {
+			t.Fatalf("failed to query: %v", err)
+		}
+		if len(result) != 1 {
+			t.Fatalf("expected 1 row, got %d", len(result))
+		}
+		if result[0]["id"] != int64(42) {
+			t.Errorf("id = %v, want 42", result[0]["id"])
+		}
+		if result[0]["name"] != "Bob" {
+			t.Errorf("name = %v, want Bob", result[0]["name"])
+		}
+		if result[0]["note"] != "none" {
+			t.Errorf("note = %v, want none", result[0]["note"])
+		}
+	})
+
+	t.Run("schema only with zero batches", func(t *testing.T) {
+		dsn := t.TempDir() + "/test_append_arrow_zero.db"
+
+		_, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+			Statements: []ducktape.ExecuteStatement{
+				{Query: `CREATE TABLE items (id BIGINT, name VARCHAR)`},
+			},
+		})
+		if err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+
+		ipcData := buildArrowIPC(t, testArrowSchema)
+		rowsAppended, bytesRead, err := AppendArrow(ctx, dsn, "test_append_arrow_zero", "main", "items", bytes.NewReader(ipcData))
+		if err != nil {
+			t.Fatalf("AppendArrow failed: %v", err)
+		}
+		if rowsAppended != 0 {
+			t.Fatalf("expected 0 rows appended, got %d", rowsAppended)
+		}
+		if bytesRead == 0 {
+			t.Fatal("expected bytesRead > 0 for schema-only stream")
+		}
+	})
+
+	t.Run("empty input returns zero", func(t *testing.T) {
+		dsn := t.TempDir() + "/test_append_arrow_empty.db"
+		rowsAppended, bytesRead, err := AppendArrow(ctx, dsn, "test_append_arrow_empty", "main", "items", bytes.NewReader(nil))
+		if err != nil {
+			t.Fatalf("expected no error on empty input, got %v", err)
+		}
+		if rowsAppended != 0 {
+			t.Fatalf("expected 0 rows, got %d", rowsAppended)
+		}
+		if bytesRead != 0 {
+			t.Fatalf("expected 0 bytes, got %d", bytesRead)
+		}
+	})
+
+	t.Run("invalid arrow IPC returns error", func(t *testing.T) {
+		dsn := t.TempDir() + "/test_append_arrow_invalid.db"
+		_, _, err := AppendArrow(ctx, dsn, "test_append_arrow_invalid", "main", "items", strings.NewReader("not arrow ipc"))
+		if err == nil {
+			t.Fatal("expected error for invalid arrow IPC, got nil")
+		}
+	})
+
+	t.Run("truncated multi-batch arrow IPC stream rolls back cleanly", func(t *testing.T) {
+		dsn := t.TempDir() + "/test_append_arrow_truncated.db"
+
+		_, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+			Statements: []ducktape.ExecuteStatement{
+				{Query: `CREATE TABLE items (id BIGINT, name VARCHAR)`},
+			},
+		})
+		if err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+
+		full := buildArrowIPC(t, testArrowSchema,
+			func(b *array.RecordBuilder) {
+				b.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2, 3}, nil)
+				b.Field(1).(*array.StringBuilder).AppendValues([]string{"a", "b", "c"}, nil)
+			},
+			func(b *array.RecordBuilder) {
+				b.Field(0).(*array.Int64Builder).AppendValues([]int64{4, 5, 6}, nil)
+				b.Field(1).(*array.StringBuilder).AppendValues([]string{"d", "e", "f"}, nil)
+			},
+		)
+		truncated := full[:len(full)-10]
+		_, _, err = AppendArrow(ctx, dsn, "test_append_arrow_truncated", "main", "items", bytes.NewReader(truncated))
+		if err == nil {
+			t.Fatal("expected error for truncated arrow IPC stream, got nil")
+		}
+
+		result, err := Query(ctx, dsn, ducktape.QueryRequest{Query: "SELECT COUNT(*) AS cnt FROM items"})
+		if err != nil {
+			t.Fatalf("failed to query: %v", err)
+		}
+		if result[0]["cnt"] != int64(0) {
+			t.Fatalf("expected 0 committed rows after rollback, got %v", result[0]["cnt"])
+		}
+	})
+
+	t.Run("concatenated arrow IPC streams are rejected without partial commit", func(t *testing.T) {
+		dsn := t.TempDir() + "/test_append_arrow_concat.db"
+
+		_, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+			Statements: []ducktape.ExecuteStatement{
+				{Query: `CREATE TABLE items (id BIGINT, name VARCHAR)`},
+			},
+		})
+		if err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+
+		stream1 := arrowStream(t, 5)
+		stream2 := arrowStream(t, 5)
+		concat := append(append([]byte(nil), stream1...), stream2...)
+		_, _, err = AppendArrow(ctx, dsn, "test_append_arrow_concat", "main", "items", bytes.NewReader(concat))
+		if err == nil {
+			t.Fatal("expected error for concatenated arrow IPC streams, got nil")
+		}
+		if !strings.Contains(err.Error(), "trailing bytes") {
+			t.Fatalf("expected trailing bytes error, got %v", err)
+		}
+
+		result, err := Query(ctx, dsn, ducktape.QueryRequest{Query: "SELECT COUNT(*) AS cnt FROM items"})
+		if err != nil {
+			t.Fatalf("failed to query: %v", err)
+		}
+		if result[0]["cnt"] != int64(0) {
+			t.Fatalf("expected 0 committed rows after rollback, got %v", result[0]["cnt"])
+		}
+	})
+}
+
+func TestHandleAppendArrowHTTP2(t *testing.T) {
+	dsn := t.TempDir() + "/test_http_arrow.db"
+	ctx := context.Background()
+
+	_, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+		Statements: []ducktape.ExecuteStatement{
+			{Query: `CREATE TABLE items (id BIGINT, name VARCHAR)`},
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to create table: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	RegisterApiRoutes(mux)
+	server := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
+	t.Cleanup(server.Close)
+
+	ipcData := arrowStream(t, 25)
+	client := ducktape.NewClient(server.URL)
+
+	chunks := func(yield func([]byte, error) bool) {
+		mid := len(ipcData) / 2
+		if !yield(ipcData[:mid], nil) {
+			return
+		}
+		yield(ipcData[mid:], nil)
+	}
+
+	resp, err := client.AppendArrow(ctx, dsn, "test_http_arrow", "main", "items", chunks, func(b []byte) (*ducktape.AppendResponse, error) {
+		var r ducktape.AppendResponse
+		return &r, json.Unmarshal(b, &r)
+	})
+	if err != nil {
+		t.Fatalf("AppendArrow HTTP call failed: %v", err)
+	}
+	if resp.Error != nil {
+		t.Fatalf("AppendArrow returned server error: %s", *resp.Error)
+	}
+	if resp.RowsAppended != 25 {
+		t.Fatalf("expected 25 rows appended, got %d", resp.RowsAppended)
+	}
+
+	result, err := Query(ctx, dsn, ducktape.QueryRequest{
+		Query: "SELECT COUNT(*) AS cnt FROM items",
+	})
+	if err != nil {
+		t.Fatalf("failed to query: %v", err)
+	}
+	if result[0]["cnt"] != int64(25) {
+		t.Fatalf("expected 25 rows in table, got %v", result[0]["cnt"])
+	}
+}
+
+func TestHandleAppendArrowMissingHeader(t *testing.T) {
+	mux := http.NewServeMux()
+	RegisterApiRoutes(mux)
+	server := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
+	t.Cleanup(server.Close)
+
+	client := ducktape.NewClient(server.URL)
+	chunks := func(yield func([]byte, error) bool) {
+		yield([]byte("ignored"), nil)
+	}
+
+	resp, err := client.AppendArrow(context.Background(), "test.db", "db", "main", "", chunks, func(b []byte) (*ducktape.AppendResponse, error) {
+		var r ducktape.AppendResponse
+		return &r, json.Unmarshal(b, &r)
+	})
+	if err != nil {
+		t.Fatalf("unexpected client error: %v", err)
+	}
+	if resp.Error == nil {
+		t.Fatal("expected server error for missing table header")
+	}
+	if !strings.Contains(*resp.Error, ducktape.DuckDBTableHeader) {
+		t.Fatalf("expected error to mention %s, got %q", ducktape.DuckDBTableHeader, *resp.Error)
+	}
+}
+
+func TestHandleAppendArrowHTTP1Rejected(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, ducktape.AppendArrowRoute, io.NopCloser(bytes.NewReader(nil)))
+	req.ProtoMajor = 1
+	req.Proto = "HTTP/1.1"
+	w := httptest.NewRecorder()
+
+	handleAppendArrow(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for HTTP/1.1, got %d", w.Code)
+	}
+}

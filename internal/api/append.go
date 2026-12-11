@@ -51,13 +51,21 @@ func envIntDefault(key string, fallback int) int {
 	return n
 }
 
-func handleAppend(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
+type duckDBAppendTarget struct {
+	dsn      string
+	database string
+	schema   string
+	table    string
+}
+
+// parseDuckDBAppendTarget validates the HTTP/2 protocol and required X-DuckDB-* headers.
+// On a bad request it writes the JSON error response and returns false.
+func parseDuckDBAppendTarget(w http.ResponseWriter, r *http.Request) (duckDBAppendTarget, bool) {
 	if r.ProtoMajor != 2 {
 		err := fmt.Errorf("HTTP/2 is required, got %s", r.Proto)
 		errMsg := err.Error()
 		handleBadRequestJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
-		return
+		return duckDBAppendTarget{}, false
 	}
 
 	dsn := r.Header.Get(ducktape.DuckDBConnectionStringHeader)
@@ -65,7 +73,7 @@ func handleAppend(w http.ResponseWriter, r *http.Request) {
 		err := fmt.Errorf("%q header is required", ducktape.DuckDBConnectionStringHeader)
 		errMsg := err.Error()
 		handleBadRequestJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
-		return
+		return duckDBAppendTarget{}, false
 	}
 
 	database := r.Header.Get(ducktape.DuckDBDatabaseHeader)
@@ -73,7 +81,7 @@ func handleAppend(w http.ResponseWriter, r *http.Request) {
 		err := fmt.Errorf("%q header is required", ducktape.DuckDBDatabaseHeader)
 		errMsg := err.Error()
 		handleBadRequestJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
-		return
+		return duckDBAppendTarget{}, false
 	}
 
 	schema := cmp.Or(r.Header.Get(ducktape.DuckDBSchemaHeader), "main")
@@ -83,33 +91,33 @@ func handleAppend(w http.ResponseWriter, r *http.Request) {
 		err := fmt.Errorf("%q header is required", ducktape.DuckDBTableHeader)
 		errMsg := err.Error()
 		handleBadRequestJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
+		return duckDBAppendTarget{}, false
+	}
+
+	return duckDBAppendTarget{
+		dsn:      dsn,
+		database: database,
+		schema:   schema,
+		table:    table,
+	}, true
+}
+
+func handleAppend(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	target, ok := parseDuckDBAppendTarget(w, r)
+	if !ok {
 		return
 	}
 
-	ctx := r.Context()
-
-	rowsAppended, bytesRead, err := Append(ctx, dsn, database, schema, table, r.Body)
+	rowsAppended, bytesRead, err := Append(r.Context(), target.dsn, target.database, target.schema, target.table, r.Body)
 	if err != nil {
 		errMsg := err.Error()
 		handleInternalServerErrorJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
 		return
 	}
 
-	// Return success response
-	response := ducktape.AppendResponse{
-		RowsAppended: rowsAppended,
-	}
-	body, err := json.Marshal(response)
-	if err != nil {
-		err := fmt.Errorf("failed to marshal response: %v", err)
-		errMsg := err.Error()
-		handleInternalServerErrorJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write(body)
-	slog.Info(fmt.Sprintf("append complete for table %s.%s.%s", database, schema, table), slog.Int64("totalRowsAppended", rowsAppended), slog.Uint64("totalBytesRead", bytesRead), slog.Duration("elapsed", time.Since(start)))
+	writeAppendResponse(w, rowsAppended)
+	slog.Info(fmt.Sprintf("append complete for table %s.%s.%s", target.database, target.schema, target.table), slog.Int64("totalRowsAppended", rowsAppended), slog.Uint64("totalBytesRead", bytesRead), slog.Duration("elapsed", time.Since(start)))
 }
 
 func Append(ctx context.Context, dsn string, database string, schema string, table string, input io.Reader) (rowsAppended int64, bytesRead uint64, err error) {

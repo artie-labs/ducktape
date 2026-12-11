@@ -166,6 +166,95 @@ Notes:
 
 </details>
 
+# Arrow IPC Append with HTTP/2 client and ducktape server to local filesystem
+
+Streams Arrow IPC batches (`POST /api/append-arrow`, `-format arrow -batch-rows 10000`) into DuckDB via `RegisterView` + `INSERT INTO ... BY NAME SELECT * FROM <view>`.
+Run on M2 Max Macbook Pro with 32GB RAM and 1TB SSD.
+
+| Test                                      | Command                                                                                                 | Throughput (MiB/sec) | Throughput (rows/sec) | Elapsed |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------------- | --------------------- | ------- |
+| Arrow IPC, 1KB row size, 1M rows, 1 stream   | `go run -tags duckdb_arrow cmd/bench/main.go -dsn 'benchmark.db' -format arrow -concurrency 1`          | 547.35 MiB/sec       | 520,850 rows/sec      | 1.92s   |
+| Arrow IPC, 1KB row size, 1M rows, 10 streams | `go run -tags duckdb_arrow cmd/bench/main.go -dsn 'benchmark.db' -format arrow -concurrency 10`         | 128.18 MiB/sec       | 121,977 rows/sec      | 8.20s   |
+| NDJSON baseline, 1KB row size, 1M rows, 1 stream   | `go run -tags duckdb_arrow cmd/bench/main.go -dsn 'benchmark.db' -format ndjson -concurrency 1`  | 154.60 MiB/sec       | 144,653 rows/sec      | 6.91s   |
+| NDJSON baseline, 1KB row size, 1M rows, 10 streams | `go run -tags duckdb_arrow cmd/bench/main.go -dsn 'benchmark.db' -format ndjson -concurrency 10` | 242.80 MiB/sec       | 227,176 rows/sec      | 4.40s   |
+
+Notes:
+- Run ducktape with `go run -tags duckdb_arrow cmd/main.go`.
+- Kill ducktape and start it again for every run to discard any cached connections.
+- Delete `benchmark.db` (and `benchmark.db.wal` if it exists) after every run.
+- On a single stream, Arrow IPC is **~3.6x faster** than NDJSON (and **~2.25x faster** than 10 concurrent NDJSON streams) because it avoids per-row JSON marshaling/unmarshaling and `Appender.AppendRow` CGO overhead.
+- With 10 concurrent streams targeting the same local table with a `PRIMARY KEY`, concurrent `INSERT INTO ... SELECT` statements serialize on DuckDB's table write lock, so a single Arrow IPC stream outperforms multiple concurrent Arrow streams to the same table.
+
+<details>
+<summary><strong>Arrow IPC: 1KB row size, 1M rows, 1 stream</strong> - Results</summary>
+
+```
+2026/12/10 19:55:14 Appended 1000000 rows (1 workers) in 1.919937458s
+2026/12/10 19:55:14 Total bytes written: 1101934888 (1050.89 MiB)
+2026/12/10 19:55:14 Throughput: 573943116.43 bytes/sec (547.35 MiB/sec)
+2026/12/10 19:55:14 Throughput: 520850.30 rows/sec
+2026/12/10 19:55:14 Worker 0: 573944349.56 bytes/sec (547.36 MiB/sec), 520851.42 rows/sec, elapsed 1.919933333 seconds
+```
+
+</details>
+
+<details>
+<summary><strong>Arrow IPC: 1KB row size, 1M rows, 10 streams</strong> - Results</summary>
+
+```
+2026/12/10 19:55:24 Appended 1000000 rows (10 workers) in 8.198277458s
+2026/12/10 19:55:24 Total bytes written: 1101938416 (1050.89 MiB)
+2026/12/10 19:55:24 Throughput: 134410968.85 bytes/sec (128.18 MiB/sec)
+2026/12/10 19:55:24 Throughput: 121976.84 rows/sec
+2026/12/10 19:55:24 Worker 0: 117088739.11 bytes/sec (111.66 MiB/sec), 106353.57 rows/sec, elapsed 0.940259916 seconds
+2026/12/10 19:55:24 Worker 1: 31759922.69 bytes/sec (30.29 MiB/sec), 28818.96 rows/sec, elapsed 3.469937666 seconds
+2026/12/10 19:55:24 Worker 2: 70489710.05 bytes/sec (67.22 MiB/sec), 63962.38 rows/sec, elapsed 1.5634190000000001 seconds
+2026/12/10 19:55:24 Worker 3: 26188193.80 bytes/sec (24.98 MiB/sec), 23763.17 rows/sec, elapsed 4.208192166 seconds
+2026/12/10 19:55:24 Worker 4: 13442467.06 bytes/sec (12.82 MiB/sec), 12197.70 rows/sec, elapsed 8.198268333 seconds
+2026/12/10 19:55:24 Worker 5: 47902766.98 bytes/sec (45.68 MiB/sec), 43466.98 rows/sec, elapsed 2.300596791 seconds
+2026/12/10 19:55:24 Worker 6: 19827139.88 bytes/sec (18.91 MiB/sec), 17991.15 rows/sec, elapsed 5.558287916 seconds
+2026/12/10 19:55:24 Worker 7: 38562158.70 bytes/sec (36.78 MiB/sec), 34991.31 rows/sec, elapsed 2.85785225 seconds
+2026/12/10 19:55:24 Worker 8: 35184471.31 bytes/sec (33.55 MiB/sec), 31926.40 rows/sec, elapsed 3.132204291 seconds
+2026/12/10 19:55:24 Worker 9: 22712154.05 bytes/sec (21.66 MiB/sec), 20609.01 rows/sec, elapsed 4.852245708 seconds
+```
+
+</details>
+
+<details>
+<summary><strong>NDJSON baseline: 1KB row size, 1M rows, 1 stream</strong> - Results</summary>
+
+```
+2026/12/10 19:55:32 Appended 1000000 rows (1 workers) in 6.913088042s
+2026/12/10 19:55:32 Total bytes written: 1120667780 (1068.75 MiB)
+2026/12/10 19:55:32 Throughput: 162108130.72 bytes/sec (154.60 MiB/sec)
+2026/12/10 19:55:32 Throughput: 144653.16 rows/sec
+2026/12/10 19:55:32 Worker 0: 162108220.63 bytes/sec (154.60 MiB/sec), 144653.24 rows/sec, elapsed 6.913084208 seconds
+```
+
+</details>
+
+<details>
+<summary><strong>NDJSON baseline: 1KB row size, 1M rows, 10 streams</strong> - Results</summary>
+
+```
+2026/12/10 19:55:37 Appended 1000000 rows (10 workers) in 4.40186875s
+2026/12/10 19:55:37 Total bytes written: 1120667780 (1068.75 MiB)
+2026/12/10 19:55:37 Throughput: 254589094.69 bytes/sec (242.80 MiB/sec)
+2026/12/10 19:55:37 Throughput: 227176.24 rows/sec
+2026/12/10 19:55:37 Worker 0: 27877470.83 bytes/sec (26.59 MiB/sec), 24920.24 rows/sec, elapsed 4.012802334 seconds
+2026/12/10 19:55:37 Worker 1: 31339690.76 bytes/sec (29.89 MiB/sec), 27959.65 rows/sec, elapsed 3.576582834 seconds
+2026/12/10 19:55:37 Worker 2: 27218770.05 bytes/sec (25.96 MiB/sec), 24283.18 rows/sec, elapsed 4.118077334 seconds
+2026/12/10 19:55:37 Worker 3: 26871556.75 bytes/sec (25.63 MiB/sec), 23973.41 rows/sec, elapsed 4.171287917 seconds
+2026/12/10 19:55:37 Worker 4: 27755736.81 bytes/sec (26.47 MiB/sec), 24762.23 rows/sec, elapsed 4.038408375 seconds
+2026/12/10 19:55:37 Worker 5: 26790999.30 bytes/sec (25.55 MiB/sec), 23901.54 rows/sec, elapsed 4.1838305 seconds
+2026/12/10 19:55:37 Worker 6: 31113941.57 bytes/sec (29.67 MiB/sec), 27758.25 rows/sec, elapsed 3.602532959 seconds
+2026/12/10 19:55:37 Worker 7: 27014240.63 bytes/sec (25.76 MiB/sec), 24100.71 rows/sec, elapsed 4.149256 seconds
+2026/12/10 19:55:37 Worker 8: 25463982.60 bytes/sec (24.28 MiB/sec), 22717.65 rows/sec, elapsed 4.4018644590000005 seconds
+2026/12/10 19:55:37 Worker 9: 27366448.69 bytes/sec (26.10 MiB/sec), 24414.93 rows/sec, elapsed 4.095854792 seconds
+```
+
+</details>
+
 # In-process Append to MotherDuck
 
 Run with:

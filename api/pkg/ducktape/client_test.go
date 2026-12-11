@@ -165,6 +165,56 @@ func TestAppendZerobusArrow(t *testing.T) {
 	}
 }
 
+func TestAppendArrow(t *testing.T) {
+	var gotPath, gotDSN, gotDB, gotSchema, gotTable, gotBody string
+	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotDSN = r.Header.Get(DuckDBConnectionStringHeader)
+		gotDB = r.Header.Get(DuckDBDatabaseHeader)
+		gotSchema = r.Header.Get(DuckDBSchemaHeader)
+		gotTable = r.Header.Get(DuckDBTableHeader)
+		body, _ := io.ReadAll(r.Body)
+		gotBody = string(body)
+		_ = json.NewEncoder(w).Encode(AppendResponse{RowsAppended: 5})
+	})
+
+	chunks := func(yield func([]byte, error) bool) {
+		if !yield([]byte("schema"), nil) {
+			return
+		}
+		yield([]byte("batch"), nil)
+	}
+
+	resp, err := NewClient(server.URL).AppendArrow(t.Context(), "test.db", "db", "main", "items", chunks, func(b []byte) (*AppendResponse, error) {
+		var resp AppendResponse
+		return &resp, json.Unmarshal(b, &resp)
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.RowsAppended != 5 {
+		t.Fatalf("expected 5 rows appended, got %d", resp.RowsAppended)
+	}
+	if gotPath != AppendArrowRoute {
+		t.Fatalf("expected %q, got %q", AppendArrowRoute, gotPath)
+	}
+	if gotDSN != "test.db" {
+		t.Fatalf("expected dsn test.db, got %q", gotDSN)
+	}
+	if gotDB != "db" {
+		t.Fatalf("expected db, got %q", gotDB)
+	}
+	if gotSchema != "main" {
+		t.Fatalf("expected schema main, got %q", gotSchema)
+	}
+	if gotTable != "items" {
+		t.Fatalf("expected table items, got %q", gotTable)
+	}
+	if gotBody != "schemabatch" {
+		t.Fatalf("expected chunks back to back without newlines, got %q", gotBody)
+	}
+}
+
 func TestCheckZerobus(t *testing.T) {
 	{
 		// The target goes in headers to the check route, with no body, and a 200 with no error passes.

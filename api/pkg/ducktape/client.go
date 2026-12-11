@@ -189,6 +189,26 @@ func (c *Client) Append(
 	return streamAppend(ctx, c, AppendRoute, headers, encoded, true, unmarshalFunc)
 }
 
+// AppendArrow streams an Arrow IPC stream into a DuckDB or MotherDuck table. chunks are written back to back and must
+// form one IPC stream: a schema whose field names match the target table's columns, then record batches.
+func (c *Client) AppendArrow(
+	ctx context.Context,
+	connectionString string,
+	database string,
+	schema string,
+	table string,
+	chunks iter.Seq2[[]byte, error],
+	unmarshalFunc func(r []byte) (*AppendResponse, error),
+) (*AppendResponse, error) {
+	headers := map[string]string{
+		DuckDBConnectionStringHeader: connectionString,
+		DuckDBDatabaseHeader:         database,
+		DuckDBSchemaHeader:           schema,
+		DuckDBTableHeader:            table,
+	}
+	return streamAppend(ctx, c, AppendArrowRoute, headers, chunks, false, unmarshalFunc)
+}
+
 // ZerobusTarget is the Databricks table a Zerobus append writes to, and the service principal it writes as.
 type ZerobusTarget struct {
 	// Endpoint is the workspace's Zerobus endpoint, such as https://<id>.zerobus.<region>.cloud.databricks.com.
