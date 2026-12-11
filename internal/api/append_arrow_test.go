@@ -430,3 +430,25 @@ func TestHandleAppendArrow_BadRequest(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendArrow_Concurrent(t *testing.T) {
+	dsn, database := newArrowTable(t, "id BIGINT, body VARCHAR")
+	schema, records := idRecords(t, 4, 50, 1024)
+	input := encodeIPC(t, schema, records...)
+	const streams = 8
+	errs := make(chan error, streams)
+	for range streams {
+		go func() {
+			_, _, err := AppendArrow(t.Context(), dsn, database, "main", "t", bytes.NewReader(input))
+			errs <- err
+		}()
+	}
+	for range streams {
+		if err := <-errs; err != nil {
+			t.Errorf("concurrent append failed: %v", err)
+		}
+	}
+	if n := countRows(t, dsn); n != streams*200 {
+		t.Fatalf("expected %d rows, got %d", streams*200, n)
+	}
+}

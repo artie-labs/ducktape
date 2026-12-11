@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
@@ -17,8 +18,8 @@ import (
 	"github.com/artie-labs/ducktape/internal/utils"
 )
 
-// arrowAppendView is the temporary view the Arrow stream is registered as. It lives on the request's own connection.
-const arrowAppendView = "ducktape_append_arrow"
+// arrowViewSeq numbers the temporary views Arrow streams are registered as.
+var arrowViewSeq atomic.Uint64
 
 // AppendArrow inserts the Arrow IPC stream in input (a schema, then record batches) into database.schema.table and
 // returns the rows inserted and the bytes read.
@@ -68,6 +69,7 @@ func AppendArrow(ctx context.Context, dsn string, database string, schema string
 		return 0, 0, fmt.Errorf("arrow schema doesn't match table %s.%s.%s: %w", database, schema, table, err)
 	}
 
+	arrowAppendView := fmt.Sprintf("ducktape_append_arrow_%d", arrowViewSeq.Add(1))
 	progress := &progressReader{ipcReader: reader, counter: counter, database: database, schema: schema, table: table}
 	// List every column and select the whole view: selecting a subset of an Arrow view's columns can return another
 	// column's data (duckdb/duckdb-go#24). DuckDB reads the stream once, so this one INSERT is its only reader.
