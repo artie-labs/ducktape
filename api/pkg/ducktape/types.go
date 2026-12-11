@@ -4,8 +4,9 @@ const (
 	ExecuteRoute = "/api/execute"
 	QueryRoute   = "/api/query"
 	AppendRoute  = "/api/append"
-	// AppendArrowRoute streams an Arrow IPC stream (a schema, then record batches) into a DuckDB or MotherDuck table.
-	// Columns are matched by name, so the schema's field names and types must match the target table's.
+	// AppendArrowRoute streams an Arrow IPC stream (a schema, record batches, and an end-of-stream marker via
+	// ipc.Writer.Close) into a DuckDB or MotherDuck table. Columns are matched by name, so the schema's field names
+	// and types must match the target table's.
 	AppendArrowRoute = "/api/append-arrow"
 	PingRoute        = "/api/ping"
 

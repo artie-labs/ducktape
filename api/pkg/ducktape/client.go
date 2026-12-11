@@ -190,7 +190,8 @@ func (c *Client) Append(
 }
 
 // AppendArrow streams an Arrow IPC stream into a DuckDB or MotherDuck table. chunks are written back to back and must
-// form one IPC stream: a schema whose field names match the target table's columns, then record batches.
+// form one complete IPC stream (ending with an EOS marker, e.g. from ipc.Writer.Close): a schema whose field names
+// match the target table's columns, then record batches.
 func (c *Client) AppendArrow(
 	ctx context.Context,
 	connectionString string,

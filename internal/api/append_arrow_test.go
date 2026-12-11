@@ -1,3 +1,5 @@
+//go:build duckdb_arrow
+
 package api
 
 import (
@@ -12,6 +14,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"golang.org/x/net/http2"
@@ -304,6 +307,130 @@ func TestAppendArrow(t *testing.T) {
 		}
 		if result[0]["cnt"] != int64(0) {
 			t.Fatalf("expected 0 committed rows after rollback, got %v", result[0]["cnt"])
+		}
+	})
+
+	t.Run("legacy 4-byte EOS marker stream succeeds", func(t *testing.T) {
+		dsn := t.TempDir() + "/test_append_arrow_legacy_eos.db"
+
+		_, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+			Statements: []ducktape.ExecuteStatement{
+				{Query: `CREATE TABLE items (id BIGINT, name VARCHAR)`},
+			},
+		})
+		if err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+
+		// Replace the 8-byte continuation EOS marker with the legacy 4-byte zero EOS marker.
+		full := arrowStream(t, 4)
+		legacy := append(append([]byte(nil), full[:len(full)-8]...), 0x00, 0x00, 0x00, 0x00)
+		rowsAppended, _, err := AppendArrow(ctx, dsn, "test_append_arrow_legacy_eos", "main", "items", bytes.NewReader(legacy))
+		if err != nil {
+			t.Fatalf("expected legacy 4-byte EOS stream to succeed, got %v", err)
+		}
+		if rowsAppended != 4 {
+			t.Fatalf("expected 4 rows appended, got %d", rowsAppended)
+		}
+	})
+
+	t.Run("rich DuckDB types round-trip accurately", func(t *testing.T) {
+		dsn := t.TempDir() + "/test_append_arrow_types.db"
+
+		_, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+			Statements: []ducktape.ExecuteStatement{
+				{Query: `CREATE TABLE typed (
+					id BIGINT,
+					score DOUBLE,
+					amount DECIMAL(10,2),
+					flag BOOLEAN,
+					d DATE,
+					ts TIMESTAMP,
+					raw BLOB,
+					tags VARCHAR[]
+				)`},
+			},
+		})
+		if err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+
+		decType := &arrow.Decimal128Type{Precision: 10, Scale: 2}
+		listType := arrow.ListOf(arrow.BinaryTypes.String)
+		schema := arrow.NewSchema([]arrow.Field{
+			{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+			{Name: "score", Type: arrow.PrimitiveTypes.Float64},
+			{Name: "amount", Type: decType},
+			{Name: "flag", Type: arrow.FixedWidthTypes.Boolean},
+			{Name: "d", Type: arrow.FixedWidthTypes.Date32},
+			{Name: "ts", Type: &arrow.TimestampType{Unit: arrow.Microsecond}},
+			{Name: "raw", Type: arrow.BinaryTypes.Binary},
+			{Name: "tags", Type: listType},
+		}, nil)
+
+		day := arrow.Date32FromTime(time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC))
+		ts := arrow.Timestamp(time.Date(2025, 6, 1, 12, 34, 56, 0, time.UTC).UnixMicro())
+		decVal := decimal128.FromI64(123456)
+
+		ipcData := buildArrowIPC(t, schema, func(b *array.RecordBuilder) {
+			b.Field(0).(*array.Int64Builder).Append(7)
+			b.Field(1).(*array.Float64Builder).Append(3.5)
+			b.Field(2).(*array.Decimal128Builder).Append(decVal)
+			b.Field(3).(*array.BooleanBuilder).Append(true)
+			b.Field(4).(*array.Date32Builder).Append(day)
+			b.Field(5).(*array.TimestampBuilder).Append(ts)
+			b.Field(6).(*array.BinaryBuilder).Append([]byte{0xde, 0xad, 0xbe, 0xef})
+			lb := b.Field(7).(*array.ListBuilder)
+			lb.Append(true)
+			vb := lb.ValueBuilder().(*array.StringBuilder)
+			vb.Append("alpha")
+			vb.Append("beta")
+		})
+
+		rowsAppended, _, err := AppendArrow(ctx, dsn, "test_append_arrow_types", "main", "typed", bytes.NewReader(ipcData))
+		if err != nil {
+			t.Fatalf("AppendArrow failed: %v", err)
+		}
+		if rowsAppended != 1 {
+			t.Fatalf("expected 1 row appended, got %d", rowsAppended)
+		}
+
+		result, err := Query(ctx, dsn, ducktape.QueryRequest{
+			Query: `SELECT id, score, amount::VARCHAR AS amount, flag, d::VARCHAR AS d, ts::VARCHAR AS ts, hex(raw) AS raw_hex, tags[1] AS tag1, tags[2] AS tag2 FROM typed`,
+		})
+		if err != nil {
+			t.Fatalf("failed to query: %v", err)
+		}
+		if len(result) != 1 {
+			t.Fatalf("expected 1 row, got %d", len(result))
+		}
+		row := result[0]
+		if row["id"] != int64(7) {
+			t.Errorf("id = %v, want 7", row["id"])
+		}
+		if row["score"] != 3.5 {
+			t.Errorf("score = %v, want 3.5", row["score"])
+		}
+		if row["amount"] != "1234.56" {
+			t.Errorf("amount = %v, want 1234.56", row["amount"])
+		}
+		if row["flag"] != true {
+			t.Errorf("flag = %v, want true", row["flag"])
+		}
+		if row["d"] != "2025-06-01" {
+			t.Errorf("d = %v, want 2025-06-01", row["d"])
+		}
+		if row["ts"] != "2025-06-01 12:34:56" {
+			t.Errorf("ts = %v, want 2025-06-01 12:34:56", row["ts"])
+		}
+		if row["raw_hex"] != "DEADBEEF" {
+			t.Errorf("raw_hex = %v, want DEADBEEF", row["raw_hex"])
+		}
+		if row["tag1"] != "alpha" {
+			t.Errorf("tag1 = %v, want alpha", row["tag1"])
+		}
+		if row["tag2"] != "beta" {
+			t.Errorf("tag2 = %v, want beta", row["tag2"])
 		}
 	})
 }
