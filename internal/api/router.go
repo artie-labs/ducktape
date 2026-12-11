@@ -53,6 +53,7 @@ func RegisterApiRoutesWithAuth(mux *http.ServeMux, authCfg auth.Config) {
 	mux.Handle(fmt.Sprintf("POST %s", ducktape.ExecuteRoute), wrap(handleExecute))
 	mux.Handle(fmt.Sprintf("POST %s", ducktape.QueryRoute), wrap(handleQuery))
 	mux.Handle(fmt.Sprintf("POST %s", ducktape.AppendRoute), wrap(handleAppend))
+	mux.Handle(fmt.Sprintf("POST %s", ducktape.AppendArrowRoute), wrap(handleAppendArrow))
 	mux.Handle(fmt.Sprintf("POST %s", ducktape.ZerobusAppendArrowRoute), wrap(handleZerobusAppendArrow))
 	mux.Handle(fmt.Sprintf("POST %s", ducktape.ZerobusCheckRoute), wrap(handleZerobusCheck))
 	mux.Handle(fmt.Sprintf("GET %s", ducktape.PingRoute), wrap(handlePing))

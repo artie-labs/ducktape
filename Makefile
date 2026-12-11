@@ -4,19 +4,19 @@ setup:
 
 .PHONY: start
 start:
-	go run cmd/main.go
+	go run -tags duckdb_arrow cmd/main.go
 
 .PHONY: debug
 debug:
-	DUCKTAPE_LOG=debug go run cmd/main.go
+	DUCKTAPE_LOG=debug go run -tags duckdb_arrow cmd/main.go
 
 .PHONY: test
 test:
-	go test -count 1 ./...
+	go test -tags duckdb_arrow -count 1 ./...
 
 .PHONY: bench
 bench:
-	go test -bench=. ./... -benchmem
+	go test -tags duckdb_arrow -bench=. ./... -benchmem
 
 .PHONY: build
 build:

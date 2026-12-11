@@ -11,6 +11,8 @@ builds:
   - id: ducktape
     main: ./cmd/main.go
     binary: ducktape
+    tags:
+      - duckdb_arrow
     env:
       - CGO_ENABLED=1
     goos:
