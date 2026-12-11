@@ -69,7 +69,13 @@ func AppendArrow(ctx context.Context, dsn string, database string, schema string
 	}
 
 	progress := &progressReader{ipcReader: reader, counter: counter, database: database, schema: schema, table: table}
-	query := fmt.Sprintf("INSERT INTO %s.%s.%s SELECT * FROM %s", quoteIdentifier(database), quoteIdentifier(schema), quoteIdentifier(table), arrowAppendView)
+	// List every column and select the whole view: selecting a subset of an Arrow view's columns can return another
+	// column's data (duckdb/duckdb-go#24). DuckDB reads the stream once, so this one INSERT is its only reader.
+	quotedColumns := make([]string, len(columns))
+	for i, column := range columns {
+		quotedColumns[i] = quoteIdentifier(column.Name)
+	}
+	query := fmt.Sprintf("INSERT INTO %s.%s.%s (%s) SELECT * FROM %s", quoteIdentifier(database), quoteIdentifier(schema), quoteIdentifier(table), strings.Join(quotedColumns, ", "), arrowAppendView)
 
 	err = conn.Raw(func(driverConn any) error {
 		arrowConn, err := duckdb.NewArrowFromConn(driverConn.(driver.Conn))
