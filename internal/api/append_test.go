@@ -3,15 +3,19 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/artie-labs/ducktape/api/pkg/ducktape"
 	_ "github.com/duckdb/duckdb-go/v2"
@@ -616,6 +620,558 @@ func TestAppend(t *testing.T) {
 
 		if count != 1000 {
 			t.Errorf("expected 1000 rows in table, got %d", count)
+		}
+	})
+}
+
+func TestEnvBoolDefault(t *testing.T) {
+	const key = "DUCKTAPE_TEST_ENV_BOOL"
+
+	tests := []struct {
+		name        string
+		value       string
+		unset       bool
+		fallback    bool
+		want        bool
+		wantWarnSub string
+	}{
+		{name: "unset returns fallback false", unset: true, fallback: false, want: false},
+		{name: "unset returns fallback true", unset: true, fallback: true, want: true},
+		{name: "empty returns fallback", value: "", fallback: false, want: false},
+		{name: "true", value: "true", fallback: false, want: true},
+		{name: "false", value: "false", fallback: true, want: false},
+		{name: "1", value: "1", fallback: false, want: true},
+		{name: "0", value: "0", fallback: true, want: false},
+		{name: "invalid warns and falls back", value: "not-a-bool", fallback: false, want: false, wantWarnSub: "Invalid value"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.unset {
+				os.Unsetenv(key)
+			} else {
+				t.Setenv(key, tc.value)
+			}
+
+			var buf bytes.Buffer
+			prevDefault := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+			t.Cleanup(func() { slog.SetDefault(prevDefault) })
+
+			if got := envBoolDefault(key, tc.fallback); got != tc.want {
+				t.Errorf("envBoolDefault(%q, %t) with value=%q = %t, want %t", key, tc.fallback, tc.value, got, tc.want)
+			}
+
+			logged := buf.String()
+			if tc.wantWarnSub == "" {
+				if strings.Contains(logged, "level=WARN") {
+					t.Errorf("expected no warning, got log: %q", logged)
+				}
+			} else if !strings.Contains(logged, tc.wantWarnSub) {
+				t.Errorf("expected WARN log containing %q, got: %q", tc.wantWarnSub, logged)
+			}
+		})
+	}
+}
+
+func TestAppendTransaction(t *testing.T) {
+	ctx := context.Background()
+
+	countRows := func(t *testing.T, dsn, table string) int64 {
+		t.Helper()
+		result, err := Query(ctx, dsn, ducktape.QueryRequest{Query: fmt.Sprintf("SELECT COUNT(*) AS n FROM %s", table)})
+		if err != nil {
+			t.Fatalf("failed to count rows: %v", err)
+		}
+		n, ok := result[0]["n"].(int64)
+		if !ok {
+			t.Fatalf("unexpected count %#v", result[0]["n"])
+		}
+		return n
+	}
+
+	createTable := func(t *testing.T, dsn, table string) {
+		t.Helper()
+		t.Cleanup(func() {
+			os.Remove(dsn)
+			os.Remove(dsn + ".wal")
+		})
+		if _, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+			Statements: []ducktape.ExecuteStatement{{Query: fmt.Sprintf("CREATE TABLE %s (id INTEGER, name VARCHAR)", table)}},
+		}); err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+	}
+
+	t.Run("commits across multiple flushes", func(t *testing.T) {
+		dsn, table := "test_append_tx_commit.db", "test_append_tx_commit"
+		createTable(t, dsn, table)
+
+		orig := flushInterval
+		flushInterval = 2
+		t.Cleanup(func() { flushInterval = orig })
+
+		ndjson := "{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n{\"rv\":[3,\"c\"]}\n{\"rv\":[4,\"d\"]}\n{\"rv\":[5,\"e\"]}\n"
+		rows, _, err := AppendWithOptions(ctx, dsn, table, "main", table, strings.NewReader(ndjson), AppendOptions{UseTransaction: true})
+		if err != nil {
+			t.Fatalf("AppendWithOptions failed: %v", err)
+		}
+		if rows != 5 {
+			t.Fatalf("expected 5 rows appended, got %d", rows)
+		}
+		if n := countRows(t, dsn, table); n != 5 {
+			t.Fatalf("expected 5 rows committed, got %d", n)
+		}
+	})
+
+	t.Run("intermediate flushes stay uncommitted until stream completes", func(t *testing.T) {
+		dsn, table := "test_append_tx_isolation.db", "test_append_tx_isolation"
+		createTable(t, dsn, table)
+
+		orig := flushInterval
+		flushInterval = 2
+		t.Cleanup(func() { flushInterval = orig })
+
+		pr, pw := io.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := AppendWithOptions(ctx, dsn, table, "main", table, pr, AppendOptions{UseTransaction: true})
+			done <- err
+		}()
+
+		// Write 2 rows to trigger an intermediate flush, plus 1 more row so we know
+		// the server has already processed row 2's flush.
+		if _, err := io.WriteString(pw, "{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n{\"rv\":[3,\"c\"]}\n"); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+		// Give the goroutine a moment to process the flush.
+		time.Sleep(100 * time.Millisecond)
+
+		// Another connection must not see the flushed-but-uncommitted rows yet.
+		if n := countRows(t, dsn, table); n != 0 {
+			pw.Close()
+			<-done
+			t.Fatalf("expected 0 visible rows before commit, got %d", n)
+		}
+
+		if _, err := io.WriteString(pw, "{\"rv\":[4,\"d\"]}\n"); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+		pw.Close()
+
+		if err := <-done; err != nil {
+			t.Fatalf("AppendWithOptions failed: %v", err)
+		}
+		if n := countRows(t, dsn, table); n != 4 {
+			t.Fatalf("expected 4 rows after commit, got %d", n)
+		}
+	})
+
+	t.Run("rolls back flushed rows on stream error", func(t *testing.T) {
+		dsn, table := "test_append_tx_rollback_err.db", "test_append_tx_rollback_err"
+		createTable(t, dsn, table)
+
+		orig := flushInterval
+		flushInterval = 2
+		t.Cleanup(func() { flushInterval = orig })
+
+		body := io.MultiReader(
+			strings.NewReader("{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n{\"rv\":[3,\"c\"]}\n"),
+			iotest.ErrReader(errors.New("client went away")),
+		)
+		if _, _, err := AppendWithOptions(ctx, dsn, table, "main", table, body, AppendOptions{UseTransaction: true}); err == nil {
+			t.Fatal("expected an error for broken stream")
+		}
+		if n := countRows(t, dsn, table); n != 0 {
+			t.Fatalf("expected all rows (including flushed ones) to be rolled back, got %d", n)
+		}
+	})
+
+	t.Run("rolls back flushed rows on context cancel and leaves no dangling tx", func(t *testing.T) {
+		dsn, table := "test_append_tx_cancel.db", "test_append_tx_cancel"
+		createTable(t, dsn, table)
+
+		orig := flushInterval
+		flushInterval = 2
+		t.Cleanup(func() { flushInterval = orig })
+
+		reqCtx, cancel := context.WithCancel(ctx)
+		pr, pw := io.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := AppendWithOptions(reqCtx, dsn, table, "main", table, pr, AppendOptions{UseTransaction: true})
+			done <- err
+		}()
+
+		if _, err := io.WriteString(pw, "{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n"); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+
+		cancel()
+		pw.CloseWithError(context.Canceled)
+
+		if err := <-done; err == nil {
+			t.Fatal("expected error on cancelled context")
+		}
+		if n := countRows(t, dsn, table); n != 0 {
+			t.Fatalf("expected 0 rows after cancel rollback, got %d", n)
+		}
+
+		// Subsequent append on the same table must succeed cleanly.
+		if _, _, err := AppendWithOptions(ctx, dsn, table, "main", table, strings.NewReader("{\"rv\":[99,\"ok\"]}\n"), AppendOptions{UseTransaction: true}); err != nil {
+			t.Fatalf("follow-up append after rollback failed: %v", err)
+		}
+		if n := countRows(t, dsn, table); n != 1 {
+			t.Fatalf("expected 1 row from follow-up append, got %d", n)
+		}
+	})
+
+	t.Run("HTTP header enables transaction and rejects invalid bool", func(t *testing.T) {
+		dsn, table := "test_append_tx_http.db", "test_append_tx_http"
+		createTable(t, dsn, table)
+
+		orig := flushInterval
+		flushInterval = 2
+		t.Cleanup(func() { flushInterval = orig })
+
+		mux := http.NewServeMux()
+		RegisterApiRoutes(mux)
+		srv := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
+		t.Cleanup(srv.Close)
+
+		client := ducktape.NewClient(srv.URL)
+		iter := func(yield func(ducktape.RowMessageResult) bool) {
+			for i := 1; i <= 5; i++ {
+				if !yield(ducktape.RowMessageResult{Row: ducktape.RowMessage{Values: []any{i, fmt.Sprintf("r%d", i)}}}) {
+					return
+				}
+			}
+		}
+		resp, err := client.Append(ctx, dsn, table, "main", table, iter,
+			func(r ducktape.RowMessage) ([]byte, error) { return json.Marshal(r) },
+			func(b []byte) (*ducktape.AppendResponse, error) {
+				var out ducktape.AppendResponse
+				return &out, json.Unmarshal(b, &out)
+			},
+			ducktape.WithTransaction(true),
+		)
+		if err != nil {
+			t.Fatalf("HTTP append with transaction failed: %v", err)
+		}
+		if resp.Error != nil {
+			t.Fatalf("unexpected server error: %s", *resp.Error)
+		}
+		if resp.RowsAppended != 5 {
+			t.Fatalf("expected 5 rows appended, got %d", resp.RowsAppended)
+		}
+		if n := countRows(t, dsn, table); n != 5 {
+			t.Fatalf("expected 5 rows in table, got %d", n)
+		}
+
+		// Invalid header value should return 400 Bad Request.
+		req, err := http.NewRequestWithContext(ctx, "POST", srv.URL+ducktape.AppendRoute, strings.NewReader(""))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set(ducktape.DuckDBConnectionStringHeader, dsn)
+		req.Header.Set(ducktape.DuckDBDatabaseHeader, table)
+		req.Header.Set(ducktape.DuckDBTableHeader, table)
+		req.Header.Set(ducktape.DuckDBAppendTransactionHeader, "not-a-bool")
+		h2Client := &http.Client{Transport: &http2.Transport{
+			AllowHTTP: true,
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, addr)
+			},
+		}}
+		httpResp, err := h2Client.Do(req)
+		if err != nil {
+			t.Fatalf("do request: %v", err)
+		}
+		httpResp.Body.Close()
+		if httpResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for invalid header, got %d", httpResp.StatusCode)
+		}
+	})
+
+	t.Run("cancel between last flush and COMMIT rolls back everything", func(t *testing.T) {
+		dsn, table := "test_append_tx_cancel_before_commit.db", "test_append_tx_cancel_before_commit"
+		createTable(t, dsn, table)
+
+		orig := flushInterval
+		flushInterval = 2
+		t.Cleanup(func() { flushInterval = orig })
+
+		reqCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		prevHook := beforeCommitHook
+		beforeCommitHook = func() error {
+			cancel()
+			return nil
+		}
+		t.Cleanup(func() { beforeCommitHook = prevHook })
+
+		ndjson := "{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n{\"rv\":[3,\"c\"]}\n"
+		if _, _, err := AppendWithOptions(reqCtx, dsn, table, "main", table, strings.NewReader(ndjson), AppendOptions{UseTransaction: true}); err == nil {
+			t.Fatal("expected error when context is cancelled right before COMMIT")
+		}
+		if n := countRows(t, dsn, table); n != 0 {
+			t.Fatalf("expected 0 rows after cancel before COMMIT, got %d", n)
+		}
+	})
+
+	t.Run("COMMIT failure triggers deferred ROLLBACK cleanly", func(t *testing.T) {
+		dsn, table := "test_append_tx_commit_fail.db", "test_append_tx_commit_fail"
+		createTable(t, dsn, table)
+
+		orig := flushInterval
+		flushInterval = 2
+		t.Cleanup(func() { flushInterval = orig })
+
+		prevHook := beforeCommitHook
+		beforeCommitHook = func() error {
+			return errors.New("injected commit failure")
+		}
+		t.Cleanup(func() { beforeCommitHook = prevHook })
+
+		ndjson := "{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n{\"rv\":[3,\"c\"]}\n"
+		if _, _, err := AppendWithOptions(ctx, dsn, table, "main", table, strings.NewReader(ndjson), AppendOptions{UseTransaction: true}); err == nil {
+			t.Fatal("expected error on commit failure")
+		}
+		if n := countRows(t, dsn, table); n != 0 {
+			t.Fatalf("expected 0 rows after failed commit rollback, got %d", n)
+		}
+		// Ensure no dangling transaction blocks subsequent writes.
+		beforeCommitHook = nil
+		if _, _, err := AppendWithOptions(ctx, dsn, table, "main", table, strings.NewReader("{\"rv\":[10,\"ok\"]}\n"), AppendOptions{UseTransaction: true}); err != nil {
+			t.Fatalf("follow-up append failed: %v", err)
+		}
+		if n := countRows(t, dsn, table); n != 1 {
+			t.Fatalf("expected 1 row after follow-up append, got %d", n)
+		}
+	})
+
+	t.Run("appender.Close failure inside transaction rolls back earlier flushes", func(t *testing.T) {
+		dsn, table := "test_append_tx_close_fail.db", "test_append_tx_close_fail"
+		t.Cleanup(func() {
+			os.Remove(dsn)
+			os.Remove(dsn + ".wal")
+		})
+		if _, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+			Statements: []ducktape.ExecuteStatement{{Query: fmt.Sprintf("CREATE TABLE %s (id INTEGER PRIMARY KEY, name VARCHAR)", table)}},
+		}); err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+
+		orig := flushInterval
+		flushInterval = 2
+		t.Cleanup(func() { flushInterval = orig })
+
+		// Rows 1 & 2 flush cleanly; row 3 has duplicate PK id=1 which fails at appender.Close().
+		ndjson := "{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n{\"rv\":[1,\"dup\"]}\n"
+		if _, _, err := AppendWithOptions(ctx, dsn, table, "main", table, strings.NewReader(ndjson), AppendOptions{UseTransaction: true}); err == nil {
+			t.Fatal("expected duplicate PK error from appender.Close()")
+		}
+		if n := countRows(t, dsn, table); n != 0 {
+			t.Fatalf("expected earlier flushed rows to roll back when appender.Close fails, got %d", n)
+		}
+	})
+
+	t.Run("HTTP/2 client disconnect mid-stream rolls back flushed rows", func(t *testing.T) {
+		dsn, table := "test_append_tx_http_drop.db", "test_append_tx_http_drop"
+		createTable(t, dsn, table)
+
+		orig := flushInterval
+		flushInterval = 2
+		t.Cleanup(func() { flushInterval = orig })
+
+		mux := http.NewServeMux()
+		RegisterApiRoutes(mux)
+		srv := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
+		t.Cleanup(srv.Close)
+
+		reqCtx, cancel := context.WithCancel(ctx)
+		client := ducktape.NewClient(srv.URL)
+		iter := func(yield func(ducktape.RowMessageResult) bool) {
+			for i := 1; i <= 2; i++ {
+				if !yield(ducktape.RowMessageResult{Row: ducktape.RowMessage{Values: []any{i, fmt.Sprintf("r%d", i)}}}) {
+					return
+				}
+			}
+			// Allow server to receive and flush the first 2 rows, then abruptly cancel the HTTP/2 stream.
+			time.Sleep(150 * time.Millisecond)
+			cancel()
+			yield(ducktape.RowMessageResult{Err: context.Canceled})
+		}
+
+		_, err := client.Append(reqCtx, dsn, table, "main", table, iter,
+			func(r ducktape.RowMessage) ([]byte, error) { return json.Marshal(r) },
+			func(b []byte) (*ducktape.AppendResponse, error) {
+				var out ducktape.AppendResponse
+				return &out, json.Unmarshal(b, &out)
+			},
+			ducktape.WithTransaction(true),
+		)
+		if err == nil {
+			t.Fatal("expected error when HTTP/2 client cancels mid-stream")
+		}
+		// Wait briefly for server handler defer ROLLBACK to finish.
+		time.Sleep(150 * time.Millisecond)
+		if n := countRows(t, dsn, table); n != 0 {
+			t.Fatalf("expected 0 rows after HTTP/2 mid-stream disconnect, got %d", n)
+		}
+	})
+
+	t.Run("idle timeout aborts and rolls back stalled stream", func(t *testing.T) {
+		dsn, table := "test_append_tx_idle_timeout.db", "test_append_tx_idle_timeout"
+		createTable(t, dsn, table)
+
+		orig := flushInterval
+		flushInterval = 2
+		t.Cleanup(func() { flushInterval = orig })
+
+		pr, pw := io.Pipe()
+		defer pw.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := AppendWithOptions(ctx, dsn, table, "main", table, pr, AppendOptions{
+				UseTransaction: true,
+				IdleTimeout:    150 * time.Millisecond,
+			})
+			done <- err
+		}()
+
+		// Send 2 rows to trigger a flush, then stall indefinitely.
+		if _, err := io.WriteString(pw, "{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n"); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+
+		err := <-done
+		if !errors.Is(err, ErrTransactionIdleTimeout) {
+			t.Fatalf("expected ErrTransactionIdleTimeout, got %v", err)
+		}
+		if n := countRows(t, dsn, table); n != 0 {
+			t.Fatalf("expected 0 rows after idle timeout rollback, got %d", n)
+		}
+	})
+
+	t.Run("transaction size cap rotates transactions and commits all rows", func(t *testing.T) {
+		dsn, table := "test_append_tx_max_bytes.db", "test_append_tx_max_bytes"
+		createTable(t, dsn, table)
+
+		// Each row is ~14 bytes; MaxTransactionBytes=30 rotates every ~2-3 rows.
+		ndjson := "{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n{\"rv\":[3,\"c\"]}\n{\"rv\":[4,\"d\"]}\n{\"rv\":[5,\"e\"]}\n"
+		rows, _, err := AppendWithOptions(ctx, dsn, table, "main", table, strings.NewReader(ndjson), AppendOptions{
+			UseTransaction:      true,
+			MaxTransactionBytes: 30,
+		})
+		if err != nil {
+			t.Fatalf("AppendWithOptions with MaxTransactionBytes failed: %v", err)
+		}
+		if rows != 5 {
+			t.Fatalf("expected 5 rows appended, got %d", rows)
+		}
+		if n := countRows(t, dsn, table); n != 5 {
+			t.Fatalf("expected 5 rows committed across rotated transactions, got %d", n)
+		}
+	})
+
+	t.Run("env default true applies to Append and header false overrides it", func(t *testing.T) {
+		dsn, table := "test_append_tx_env_override.db", "test_append_tx_env_override"
+		createTable(t, dsn, table)
+
+		origTx := appendTransactionDefault
+		origFlush := flushInterval
+		appendTransactionDefault = true
+		flushInterval = 2
+		t.Cleanup(func() {
+			appendTransactionDefault = origTx
+			flushInterval = origFlush
+		})
+
+		// Direct Append() picks up appendTransactionDefault=true and rolls back on failure.
+		body := io.MultiReader(
+			strings.NewReader("{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n{\"rv\":[3,\"c\"]}\n"),
+			iotest.ErrReader(errors.New("boom")),
+		)
+		if _, _, err := Append(ctx, dsn, table, "main", table, body); err == nil {
+			t.Fatal("expected error")
+		}
+		if n := countRows(t, dsn, table); n != 0 {
+			t.Fatalf("expected 0 rows when appendTransactionDefault=true, got %d", n)
+		}
+
+		// Explicit header false overrides env default back to per-flush commit.
+		// Row 3 is invalid JSON so rows 1-2 flush and commit before row 3 fails.
+		mux := http.NewServeMux()
+		RegisterApiRoutes(mux)
+		srv := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
+		t.Cleanup(srv.Close)
+
+		client := ducktape.NewClient(srv.URL)
+		iter := func(yield func(ducktape.RowMessageResult) bool) {
+			for i := 1; i <= 3; i++ {
+				if !yield(ducktape.RowMessageResult{Row: ducktape.RowMessage{Values: []any{i, fmt.Sprintf("r%d", i)}}}) {
+					return
+				}
+			}
+		}
+		var rowNum int
+		resp, err := client.Append(ctx, dsn, table, "main", table, iter,
+			func(r ducktape.RowMessage) ([]byte, error) {
+				rowNum++
+				if rowNum == 3 {
+					return []byte("{invalid json}"), nil
+				}
+				return json.Marshal(r)
+			},
+			func(b []byte) (*ducktape.AppendResponse, error) {
+				var out ducktape.AppendResponse
+				return &out, json.Unmarshal(b, &out)
+			},
+			ducktape.WithTransaction(false),
+		)
+		if err != nil {
+			t.Fatalf("unexpected transport error: %v", err)
+		}
+		if resp == nil || resp.Error == nil {
+			t.Fatalf("expected server error on invalid JSON row, got %+v", resp)
+		}
+		if n := countRows(t, dsn, table); n != 2 {
+			t.Fatalf("expected 2 flushed rows when header overrides default to false, got %d", n)
+		}
+	})
+
+	t.Run("Artie retry after transactional failure succeeds without duplicates", func(t *testing.T) {
+		dsn, table := "test_append_tx_retry.db", "test_append_tx_retry"
+		createTable(t, dsn, table)
+
+		orig := flushInterval
+		flushInterval = 2
+		t.Cleanup(func() { flushInterval = orig })
+
+		// First attempt fails after flushing 2 rows -> full rollback (0 rows).
+		failing := io.MultiReader(
+			strings.NewReader("{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n{\"rv\":[3,\"c\"]}\n"),
+			iotest.ErrReader(errors.New("transient network error")),
+		)
+		if _, _, err := AppendWithOptions(ctx, dsn, table, "main", table, failing, AppendOptions{UseTransaction: true}); err == nil {
+			t.Fatal("expected first attempt to fail")
+		}
+		if n := countRows(t, dsn, table); n != 0 {
+			t.Fatalf("expected 0 rows after failed attempt, got %d", n)
+		}
+
+		// Retry sends the full 4-row batch -> exact 4 rows, no duplicates.
+		retryBody := "{\"rv\":[1,\"a\"]}\n{\"rv\":[2,\"b\"]}\n{\"rv\":[3,\"c\"]}\n{\"rv\":[4,\"d\"]}\n"
+		if _, _, err := AppendWithOptions(ctx, dsn, table, "main", table, strings.NewReader(retryBody), AppendOptions{UseTransaction: true}); err != nil {
+			t.Fatalf("retry failed: %v", err)
+		}
+		if n := countRows(t, dsn, table); n != 4 {
+			t.Fatalf("expected 4 rows after retry, got %d", n)
 		}
 	})
 }

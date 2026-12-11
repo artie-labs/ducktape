@@ -153,6 +153,36 @@ func (c *Client) Query(
 	return unmarshalFunc(responseBody)
 }
 
+type AppendOption func(headers map[string]string)
+
+// WithTransaction wraps the entire append request in a single DuckDB transaction
+// instead of committing each intermediate flush independently.
+func WithTransaction(enabled bool) AppendOption {
+	return func(headers map[string]string) {
+		if enabled {
+			headers[DuckDBAppendTransactionHeader] = "true"
+		} else {
+			headers[DuckDBAppendTransactionHeader] = "false"
+		}
+	}
+}
+
+// WithTransactionIdleTimeout sets the maximum idle time between reads while an
+// append transaction is open. Zero disables the idle timeout.
+func WithTransactionIdleTimeout(d time.Duration) AppendOption {
+	return func(headers map[string]string) {
+		headers[DuckDBAppendTransactionIdleTimeoutHeader] = d.String()
+	}
+}
+
+// WithTransactionMaxBytes caps the number of payload bytes buffered in a single
+// append transaction before rotating (COMMIT + BEGIN). Zero means unbounded.
+func WithTransactionMaxBytes(maxBytes int64) AppendOption {
+	return func(headers map[string]string) {
+		headers[DuckDBAppendTransactionMaxBytesHeader] = fmt.Sprintf("%d", maxBytes)
+	}
+}
+
 // Append streams rows from streamIterator to the server. It waits for streamIterator to return, so the iterator
 // shouldn't block.
 func (c *Client) Append(
@@ -164,12 +194,18 @@ func (c *Client) Append(
 	streamIterator iter.Seq[RowMessageResult],
 	marshalFunc func(r RowMessage) ([]byte, error),
 	unmarshalFunc func(r []byte) (*AppendResponse, error),
+	opts ...AppendOption,
 ) (*AppendResponse, error) {
 	headers := map[string]string{
 		DuckDBConnectionStringHeader: connectionString,
 		DuckDBDatabaseHeader:         database,
 		DuckDBSchemaHeader:           schema,
 		DuckDBTableHeader:            table,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(headers)
+		}
 	}
 	encoded := func(yield func([]byte, error) bool) {
 		for result := range streamIterator {

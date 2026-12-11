@@ -14,10 +14,13 @@ const (
 	// service principal's secret and its access to the table.
 	ZerobusCheckRoute = "/api/zerobus/check"
 
-	DuckDBConnectionStringHeader = "X-DuckDB-Connection-String"
-	DuckDBDatabaseHeader         = "X-DuckDB-Database"
-	DuckDBSchemaHeader           = "X-DuckDB-Schema"
-	DuckDBTableHeader            = "X-DuckDB-Table"
+	DuckDBConnectionStringHeader             = "X-DuckDB-Connection-String"
+	DuckDBDatabaseHeader                     = "X-DuckDB-Database"
+	DuckDBSchemaHeader                       = "X-DuckDB-Schema"
+	DuckDBTableHeader                        = "X-DuckDB-Table"
+	DuckDBAppendTransactionHeader            = "X-DuckDB-Append-Transaction"
+	DuckDBAppendTransactionIdleTimeoutHeader = "X-DuckDB-Append-Transaction-Idle-Timeout"
+	DuckDBAppendTransactionMaxBytesHeader    = "X-DuckDB-Append-Transaction-Max-Bytes"
 
 	// ZerobusEndpointHeader is the workspace's Zerobus endpoint, such as https://<id>.zerobus.<region>.cloud.databricks.com.
 	ZerobusEndpointHeader = "X-Zerobus-Endpoint"
