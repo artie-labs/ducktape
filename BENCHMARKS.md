@@ -324,3 +324,40 @@ Notes:
 ```
 
 </details>
+
+# Arrow append vs NDJSON append with ducktape to local filesystem
+
+`/api/append-arrow` (`-arrow`) against `/api/append` (NDJSON row messages), 100k rows of ~20 KB each (~2 GB), about
+the row width of a CDC pipeline on wide tables. Run on an Apple Silicon MacBook Pro, December 2026.
+
+| Test                         | Command                                                                                                       |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| NDJSON, 1 stream             | `go run cmd/bench/main.go -dsn 'benchmark.db' -num-rows 100000 -row-size 20480 -concurrency 1`                |
+| NDJSON, 8 streams            | `go run cmd/bench/main.go -dsn 'benchmark.db' -num-rows 100000 -row-size 20480 -concurrency 8`                |
+| Arrow, 1 stream              | `go run cmd/bench/main.go -dsn 'benchmark.db' -num-rows 100000 -row-size 20480 -concurrency 1 -arrow`         |
+| Arrow, 8 streams             | `go run cmd/bench/main.go -dsn 'benchmark.db' -num-rows 100000 -row-size 20480 -concurrency 8 -arrow`         |
+
+Notes:
+- Run ducktape with `make start` (it needs `-tags duckdb_arrow`), restart it for every run, and delete `benchmark.db`
+  (and `benchmark.db.wal`) after every run.
+- Arrow batches are 1,000 rows (`-arrow-batch-rows`).
+
+| Test              | Run 1  | Run 2  | Rows/sec (best) |
+| ----------------- | ------ | ------ | --------------- |
+| NDJSON, 1 stream  | 43.5 s | 48.6 s | 2,301           |
+| NDJSON, 8 streams | 13.2 s | 14.7 s | 7,576           |
+| Arrow, 1 stream   | 5.6 s  | 5.3 s  | 18,782          |
+| Arrow, 8 streams  | 4.1 s  | 4.1 s  | 24,627          |
+
+Arrow is ~8x faster on one stream and ~3x faster on eight. Two things make the difference: DuckDB reads the Arrow
+batches column by column instead of ducktape decoding JSON and appending row by row, and the Arrow append commits once
+per request instead of every `DUCKTAPE_FLUSH_BYTES`.
+
+How the Arrow ingest path was chosen (same 2 GB of rows, in-process, one connection):
+
+| Approach                                                         | Time        |
+| ---------------------------------------------------------------- | ----------- |
+| Arrow view, one `INSERT INTO ... SELECT` for the whole stream    | 3.0–3.7 s   |
+| Arrow batches converted to Appender rows, one flush at the end   | 4.3–4.8 s   |
+| Arrow view, one `INSERT` (and commit) per ~40 MB                 | 6.7–7.6 s   |
+| Arrow batches converted to Appender rows, flush every ~32 MiB    | 6.8–7.5 s   |
