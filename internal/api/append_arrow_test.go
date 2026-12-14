@@ -5,6 +5,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/arrow/memory/mallocator"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 
@@ -525,4 +527,229 @@ func TestHandleAppendArrowHTTP1Rejected(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for HTTP/1.1, got %d", w.Code)
 	}
+}
+
+func TestAppendArrow_MallocatorZeroLeak(t *testing.T) {
+	ctx := context.Background()
+	schema := testArrowSchema
+	batchFill := func(start int64) func(*array.RecordBuilder) {
+		return func(b *array.RecordBuilder) {
+			idB := b.Field(0).(*array.Int64Builder)
+			nameB := b.Field(1).(*array.StringBuilder)
+			for i := range int64(250) {
+				idB.Append(start + i)
+				nameB.Append("row-payload-value")
+			}
+		}
+	}
+	multiBatch := buildArrowIPC(t, schema, batchFill(0), batchFill(250), batchFill(500))
+	dupPKStream := buildArrowIPC(t, schema, batchFill(0), batchFill(0))
+
+	createItems := func(t *testing.T, dsn, ddl string) {
+		t.Helper()
+		if _, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+			Statements: []ducktape.ExecuteStatement{{Query: ddl}},
+		}); err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+	}
+
+	assertZeroAllocated := func(t *testing.T, alloc *mallocator.Mallocator) {
+		t.Helper()
+		if got := alloc.AllocatedBytes(); got != 0 {
+			t.Fatalf("C-heap leak detected: AllocatedBytes() = %d, want 0", got)
+		}
+	}
+
+	t.Run("happy path multi-batch", func(t *testing.T) {
+		dsn := t.TempDir() + "/leak_ok.db"
+		createItems(t, dsn, `CREATE TABLE items (id BIGINT, name VARCHAR)`)
+		alloc := mallocator.NewMallocator()
+		rows, _, err := appendArrow(ctx, dsn, "leak_ok", "main", "items", bytes.NewReader(multiBatch), alloc)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if rows != 750 {
+			t.Fatalf("expected 750 rows, got %d", rows)
+		}
+		assertZeroAllocated(t, alloc)
+
+		views, err := Query(ctx, dsn, ducktape.QueryRequest{
+			Query: `SELECT view_name FROM duckdb_views() WHERE view_name LIKE '__ducktape_arrow_%'`,
+		})
+		if err != nil {
+			t.Fatalf("failed to query duckdb_views: %v", err)
+		}
+		if len(views) != 0 {
+			t.Fatalf("expected 0 leaked __ducktape_arrow views, got %+v", views)
+		}
+	})
+
+	t.Run("truncated mid-batch", func(t *testing.T) {
+		dsn := t.TempDir() + "/leak_trunc.db"
+		createItems(t, dsn, `CREATE TABLE items (id BIGINT, name VARCHAR)`)
+		alloc := mallocator.NewMallocator()
+		if _, _, err := appendArrow(ctx, dsn, "leak_trunc", "main", "items", bytes.NewReader(multiBatch[:len(multiBatch)-200]), alloc); err == nil {
+			t.Fatal("expected truncation error, got nil")
+		}
+		assertZeroAllocated(t, alloc)
+	})
+
+	t.Run("missing EOS marker", func(t *testing.T) {
+		dsn := t.TempDir() + "/leak_noeos.db"
+		createItems(t, dsn, `CREATE TABLE items (id BIGINT, name VARCHAR)`)
+		alloc := mallocator.NewMallocator()
+		if _, _, err := appendArrow(ctx, dsn, "leak_noeos", "main", "items", bytes.NewReader(multiBatch[:len(multiBatch)-8]), alloc); err == nil {
+			t.Fatal("expected missing EOS error, got nil")
+		}
+		assertZeroAllocated(t, alloc)
+	})
+
+	t.Run("trailing bytes", func(t *testing.T) {
+		dsn := t.TempDir() + "/leak_trail.db"
+		createItems(t, dsn, `CREATE TABLE items (id BIGINT, name VARCHAR)`)
+		concat := append(append([]byte(nil), multiBatch...), multiBatch...)
+		alloc := mallocator.NewMallocator()
+		if _, _, err := appendArrow(ctx, dsn, "leak_trail", "main", "items", bytes.NewReader(concat), alloc); err == nil {
+			t.Fatal("expected trailing bytes error, got nil")
+		}
+		assertZeroAllocated(t, alloc)
+	})
+
+	t.Run("missing target table SQL error", func(t *testing.T) {
+		dsn := t.TempDir() + "/leak_sqlerr.db"
+		alloc := mallocator.NewMallocator()
+		if _, _, err := appendArrow(ctx, dsn, "leak_sqlerr", "main", "does_not_exist", bytes.NewReader(multiBatch), alloc); err == nil {
+			t.Fatal("expected SQL error, got nil")
+		}
+		assertZeroAllocated(t, alloc)
+	})
+
+	t.Run("duplicate primary key mid-stream SQL error", func(t *testing.T) {
+		dsn := t.TempDir() + "/leak_pk.db"
+		createItems(t, dsn, `CREATE TABLE items (id BIGINT PRIMARY KEY, name VARCHAR)`)
+		alloc := mallocator.NewMallocator()
+		if _, _, err := appendArrow(ctx, dsn, "leak_pk", "main", "items", bytes.NewReader(dupPKStream), alloc); err == nil {
+			t.Fatal("expected primary key conflict error, got nil")
+		}
+		assertZeroAllocated(t, alloc)
+	})
+}
+
+type failOnReadReader struct {
+	t *testing.T
+}
+
+func (f failOnReadReader) Read([]byte) (int, error) {
+	f.t.Error("expected Read not to be called when context is already canceled")
+	return 0, io.EOF
+}
+
+type cancelOnEOFReader struct {
+	r      io.Reader
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnEOFReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if errors.Is(err, io.EOF) {
+		c.cancel()
+	}
+	return n, err
+}
+
+func TestAppendArrow_CanceledContext(t *testing.T) {
+	t.Run("already canceled before start does not read input", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		dsn := t.TempDir() + "/cancel_start.db"
+		_, _, err := AppendArrow(ctx, dsn, "cancel_start", "main", "items", failOnReadReader{t: t})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("canceled before commit rolls back without committing", func(t *testing.T) {
+		dsn := t.TempDir() + "/cancel_commit.db"
+		if _, err := Execute(context.Background(), dsn, ducktape.ExecuteRequest{
+			Statements: []ducktape.ExecuteStatement{{Query: `CREATE TABLE items (id BIGINT, name VARCHAR)`}},
+		}); err != nil {
+			t.Fatalf("failed to create table: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r := &cancelOnEOFReader{r: bytes.NewReader(arrowStream(t, 10)), cancel: cancel}
+
+		_, _, err := AppendArrow(ctx, dsn, "cancel_commit", "main", "items", r)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+
+		result, err := Query(context.Background(), dsn, ducktape.QueryRequest{Query: "SELECT COUNT(*) AS cnt FROM items"})
+		if err != nil {
+			t.Fatalf("failed to query: %v", err)
+		}
+		if result[0]["cnt"] != int64(0) {
+			t.Fatalf("expected 0 committed rows after rollback, got %v", result[0]["cnt"])
+		}
+	})
+}
+
+func TestAppendArrow_DropsViewOnSuccessAndError(t *testing.T) {
+	ctx := context.Background()
+	dsn := t.TempDir() + "/views.db"
+	if _, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
+		Statements: []ducktape.ExecuteStatement{{Query: `CREATE TABLE items (id BIGINT, name VARCHAR)`}},
+	}); err != nil {
+		t.Fatalf("failed to create table: %v", err)
+	}
+
+	assertNoViews := func(t *testing.T) {
+		t.Helper()
+		views, err := Query(ctx, dsn, ducktape.QueryRequest{
+			Query: `SELECT view_name FROM duckdb_views() WHERE view_name LIKE '__ducktape_arrow_%'`,
+		})
+		if err != nil {
+			t.Fatalf("failed to query duckdb_views: %v", err)
+		}
+		if len(views) != 0 {
+			t.Fatalf("expected 0 leaked views, got %+v", views)
+		}
+	}
+
+	// Simulate two sequential appends across a process restart (arrowViewSeq reset to 0).
+	if _, _, err := AppendArrow(ctx, dsn, "views", "main", "items", bytes.NewReader(arrowStream(t, 5))); err != nil {
+		t.Fatalf("first AppendArrow failed: %v", err)
+	}
+	assertNoViews(t)
+
+	arrowViewSeq.Store(0)
+	if _, _, err := AppendArrow(ctx, dsn, "views", "main", "items", bytes.NewReader(arrowStream(t, 5))); err != nil {
+		t.Fatalf("second AppendArrow after seq reset failed: %v", err)
+	}
+	assertNoViews(t)
+
+	// Failed append (missing target table) must also drop its registered view.
+	if _, _, err := AppendArrow(ctx, dsn, "views", "main", "nonexistent", bytes.NewReader(arrowStream(t, 5))); err == nil {
+		t.Fatal("expected error for missing table")
+	}
+	assertNoViews(t)
+
+	// Concurrent appends must not conflict on view creation/cleanup or leave views behind.
+	const workers = 4
+	errCh := make(chan error, workers)
+	for range workers {
+		go func() {
+			_, _, err := AppendArrow(ctx, dsn, "views", "main", "items", bytes.NewReader(arrowStream(t, 10)))
+			errCh <- err
+		}()
+	}
+	for range workers {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent AppendArrow failed: %v", err)
+		}
+	}
+	assertNoViews(t)
 }

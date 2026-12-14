@@ -4,7 +4,9 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql/driver"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +17,8 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow/ipc"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/arrow/memory/mallocator"
 	"github.com/duckdb/duckdb-go/v2"
 
 	"github.com/artie-labs/ducktape/api/pkg/ducktape"
@@ -72,9 +76,20 @@ func handleAppendArrow(w http.ResponseWriter, r *http.Request) {
 // AppendArrow streams an Arrow IPC stream from input into database.schema.table by registering the stream via DuckDB's
 // Arrow C Stream Interface and inserting by column name inside a single transaction.
 func AppendArrow(ctx context.Context, dsn string, database string, schema string, table string, input io.Reader) (int64, uint64, error) {
+	// Use C-heap memory for Arrow buffers exported across the C Stream Interface: Go's CGO rules forbid storing
+	// Go heap pointers in C-allocated ArrowArray.buffers across CGO calls (panics under GOEXPERIMENT=cgocheck2),
+	// and freeing each batch deterministically keeps streaming buffers off Go's GC heap.
+	return appendArrow(ctx, dsn, database, schema, table, input, mallocator.NewMallocator())
+}
+
+func appendArrow(ctx context.Context, dsn string, database string, schema string, table string, input io.Reader, alloc memory.Allocator) (int64, uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, fmt.Errorf("context canceled before reading arrow IPC stream for %s.%s.%s: %w", database, schema, table, err)
+	}
+
 	cr := &countingReader{r: input}
-	msgReader := &eosMessageReader{MessageReader: ipc.NewMessageReader(cr)}
-	ipcReader, err := ipc.NewReaderFromMessageReader(msgReader)
+	msgReader := &eosMessageReader{MessageReader: ipc.NewMessageReader(cr, ipc.WithAllocator(alloc))}
+	ipcReader, err := ipc.NewReaderFromMessageReader(msgReader, ipc.WithAllocator(alloc))
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			if cr.n.Load() == 0 {
@@ -102,7 +117,7 @@ func AppendArrow(ctx context.Context, dsn string, database string, schema string
 	}
 	defer conn.Close()
 
-	viewName := fmt.Sprintf("__ducktape_arrow_%d", arrowViewSeq.Add(1))
+	viewName := nextArrowViewName()
 	var releaseView func()
 	err = conn.Raw(func(driverConn any) error {
 		ar, arErr := duckdb.NewArrowFromConn(driverConn.(driver.Conn))
@@ -117,6 +132,14 @@ func AppendArrow(ctx context.Context, dsn string, database string, schema string
 		return 0, cr.n.Load(), fmt.Errorf("failed to register arrow view for database %s, schema %s, table %s: %w", database, schema, table, err)
 	}
 	defer releaseView()
+	// duckdb_arrow_scan registers a persistent (non-temporary) view in the active database catalog holding a raw C
+	// pointer to the ArrowArrayStream. Always drop it before releaseView frees the stream so we never leak zombie
+	// views into the catalog or leave a dangling pointer reachable by future queries.
+	defer func() {
+		if _, dropErr := conn.ExecContext(context.Background(), fmt.Sprintf("DROP VIEW IF EXISTS %s", quoteIdentifier(viewName))); dropErr != nil {
+			slog.Warn("failed to drop arrow scan view", slog.String("view", viewName), slog.Any("error", dropErr))
+		}
+	}()
 
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -156,10 +179,19 @@ func AppendArrow(ctx context.Context, dsn string, database string, schema string
 	if err != nil {
 		return 0, cr.n.Load(), fmt.Errorf("failed to read rows affected for %s.%s.%s: %w", database, schema, table, err)
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, cr.n.Load(), fmt.Errorf("context canceled before committing arrow insert into %s.%s.%s: %w", database, schema, table, err)
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, cr.n.Load(), fmt.Errorf("failed to commit arrow insert into %s.%s.%s: %w", database, schema, table, err)
 	}
 	return rowsAppended, cr.n.Load(), nil
+}
+
+func nextArrowViewName() string {
+	var randBytes [8]byte
+	_, _ = rand.Read(randBytes[:])
+	return fmt.Sprintf("__ducktape_arrow_%d_%s", arrowViewSeq.Add(1), hex.EncodeToString(randBytes[:]))
 }
 
 func quoteIdentifier(ident string) string {
