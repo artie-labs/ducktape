@@ -753,3 +753,88 @@ func TestAppendArrow_DropsViewOnSuccessAndError(t *testing.T) {
 	}
 	assertNoViews(t)
 }
+
+// cancelAtReader serves the first n bytes of r, then cancels the request context and either fails like a dropped
+// connection or keeps serving the rest of the stream.
+type cancelAtReader struct {
+	r          *bytes.Reader
+	n          int
+	cancel     context.CancelFunc
+	disconnect bool
+}
+
+func (c *cancelAtReader) Read(p []byte) (int, error) {
+	if c.n > 0 {
+		n, err := c.r.Read(p[:min(len(p), c.n)])
+		c.n -= n
+		return n, err
+	}
+	if c.cancel != nil {
+		c.cancel()
+		c.cancel = nil
+		// Let anything watching the context react before the append moves on.
+		time.Sleep(20 * time.Millisecond)
+	}
+	if c.disconnect {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return c.r.Read(p)
+}
+
+func TestAppendArrow_CanceledContextDropsView(t *testing.T) {
+	fill := func(b *array.RecordBuilder) {
+		for i := range int64(5000) {
+			b.Field(0).(*array.Int64Builder).Append(i)
+			b.Field(1).(*array.StringBuilder).Append("row-payload-value")
+		}
+	}
+	stream := buildArrowIPC(t, testArrowSchema, fill, fill, fill, fill)
+
+	for _, tc := range []struct {
+		name       string
+		cancelAt   int
+		disconnect bool
+	}{
+		{name: "client disconnects mid-insert", cancelAt: len(stream) / 2, disconnect: true},
+		{name: "canceled mid-insert", cancelAt: len(stream) / 2},
+		{name: "canceled after insert before commit", cancelAt: len(stream)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn := t.TempDir() + "/cancel_view.db"
+			if _, err := Execute(context.Background(), dsn, ducktape.ExecuteRequest{
+				Statements: []ducktape.ExecuteStatement{{Query: `CREATE TABLE items (id BIGINT, name VARCHAR)`}},
+			}); err != nil {
+				t.Fatalf("failed to create table: %v", err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			r := &cancelAtReader{r: bytes.NewReader(stream), n: tc.cancelAt, cancel: cancel, disconnect: tc.disconnect}
+			alloc := mallocator.NewMallocator()
+			if _, _, err := appendArrow(ctx, dsn, "cancel_view", "main", "items", r, alloc); err == nil {
+				t.Fatal("expected error from canceled append, got nil")
+			}
+			if got := alloc.AllocatedBytes(); got != 0 {
+				t.Errorf("C-heap leak detected: AllocatedBytes() = %d, want 0", got)
+			}
+
+			views, err := Query(context.Background(), dsn, ducktape.QueryRequest{
+				Query: `SELECT view_name FROM duckdb_views() WHERE view_name LIKE '__ducktape_arrow_%'`,
+			})
+			if err != nil {
+				t.Fatalf("failed to query duckdb_views: %v", err)
+			}
+			if len(views) != 0 {
+				t.Errorf("expected 0 leaked views, got %+v", views)
+			}
+
+			rows, err := Query(context.Background(), dsn, ducktape.QueryRequest{Query: "SELECT COUNT(*) AS cnt FROM items"})
+			if err != nil {
+				t.Fatalf("failed to count rows: %v", err)
+			}
+			if rows[0]["cnt"] != int64(0) {
+				t.Errorf("expected 0 committed rows, got %v", rows[0]["cnt"])
+			}
+		})
+	}
+}

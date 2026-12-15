@@ -141,7 +141,10 @@ func appendArrow(ctx context.Context, dsn string, database string, schema string
 		}
 	}()
 
-	tx, err := conn.BeginTx(ctx, nil)
+	// Detach the transaction from ctx: on cancel, database/sql would otherwise roll back in the background and close
+	// conn, so the DROP VIEW above would fail and leak the view. ctx still interrupts the insert, and is rechecked
+	// before commit.
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		return 0, cr.n.Load(), fmt.Errorf("failed to begin transaction for %s.%s.%s: %w", database, schema, table, err)
 	}
