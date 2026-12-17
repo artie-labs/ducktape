@@ -62,7 +62,7 @@ func handleAppendArrow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rowsAppended, bytesRead, err := AppendArrow(r.Context(), target.dsn, target.database, target.schema, target.table, r.Body)
+	rowsAppended, bytesRead, err := AppendArrow(r.Context(), target.dsn, target.database, target.schema, target.table, pumpBody(r))
 	if err != nil {
 		errMsg := err.Error()
 		handleInternalServerErrorJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
@@ -168,10 +168,15 @@ func appendArrow(ctx context.Context, dsn string, database string, schema string
 		return 0, cr.n.Load(), fmt.Errorf("arrow IPC stream error while inserting into %s.%s.%s: %w", database, schema, table, streamErr)
 	}
 
-	// Reject unexpected trailing bytes (e.g. concatenated IPC streams) so data isn't silently dropped.
+	// Reject unexpected trailing bytes (e.g. concatenated IPC streams) so data isn't silently dropped. Only commit once
+	// the client has ended the request: one that went away may retry, and would append the same rows again.
 	var trail [1]byte
-	if n, _ := cr.Read(trail[:]); n > 0 {
+	n, err := io.ReadFull(cr, trail[:])
+	if n > 0 {
 		return 0, cr.n.Load(), fmt.Errorf("unexpected trailing bytes after arrow IPC stream end for %s.%s.%s: send a single continuous IPC stream", database, schema, table)
+	}
+	if !errors.Is(err, io.EOF) {
+		return 0, cr.n.Load(), fmt.Errorf("failed waiting for the request body to end for %s.%s.%s: %w", database, schema, table, err)
 	}
 
 	if !msgReader.sawEOS.Load() {

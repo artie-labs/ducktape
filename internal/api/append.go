@@ -109,7 +109,7 @@ func handleAppend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rowsAppended, bytesRead, err := Append(r.Context(), target.dsn, target.database, target.schema, target.table, r.Body)
+	rowsAppended, bytesRead, err := Append(r.Context(), target.dsn, target.database, target.schema, target.table, pumpBody(r))
 	if err != nil {
 		errMsg := err.Error()
 		handleInternalServerErrorJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
@@ -187,6 +187,10 @@ func Append(ctx context.Context, dsn string, database string, schema string, tab
 
 		var rowMsg ducktape.RowMessage
 		if err := json.Unmarshal(line, &rowMsg); err != nil {
+			// After a failed read, the Scanner still returns the partial last line. Report the read error, not the bad JSON.
+			if readErr := scanner.Err(); readErr != nil {
+				err = readErr
+			}
 			return 0, 0, fmt.Errorf("failed to unmarshal row message for database %s, schema %s, table %s: %w", database, schema, table, err)
 		}
 
