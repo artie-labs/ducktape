@@ -71,22 +71,9 @@ func main() {
 		port = "8080"
 	}
 
-	// Wrap the mux with h2c to support both HTTP/1.1 and HTTP/2
-	requests := &runningRequests{}
-	h2cHandler := h2c.NewHandler(requests.track(mux), &http2.Server{
-		MaxReadFrameSize:             ducktape.RecommendedBufferSize,
-		MaxUploadBufferPerConnection: ducktape.RecommendedBufferSize * 16, // 16 MB connection window
-		MaxUploadBufferPerStream:     ducktape.RecommendedBufferSize * 4,  // 4 MB per stream
-		IdleTimeout:                  idleTimeout,
-	})
-
 	api.SetDraining(false)
-	server := &http.Server{
-		Addr:              "0.0.0.0:" + port,
-		Handler:           h2cHandler,
-		ReadHeaderTimeout: readHeaderTimeout,
-		IdleTimeout:       idleTimeout,
-	}
+	requests := &runningRequests{}
+	server := newServer("0.0.0.0:"+port, mux, requests)
 
 	serverErrCh := make(chan error, 1)
 	go func() {
@@ -136,8 +123,39 @@ func main() {
 	}
 }
 
-// shutdownServer stops the server and waits for the requests still running. h2c takes each HTTP/2 connection over from the
-// server, so server.Shutdown doesn't wait for the appends on them.
+const (
+	streamWindow     = ducktape.RecommendedBufferSize * 4  // 4 MB
+	connectionWindow = ducktape.RecommendedBufferSize * 16 // 16 MB
+)
+
+// newServer serves HTTP/1.1 and unencrypted HTTP/2. net/http serves clients that start in HTTP/2 itself, so on Shutdown
+// it sends them GOAWAY and waits for their requests. h2c still handles the HTTP/1.1 "Upgrade: h2c" handshake, but it
+// takes those connections over from the server, so requests tracks them for shutdown.
+func newServer(addr string, handler http.Handler, requests *runningRequests) *http.Server {
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	return &http.Server{
+		Addr: addr,
+		Handler: h2c.NewHandler(requests.track(handler), &http2.Server{
+			MaxReadFrameSize:             ducktape.RecommendedBufferSize,
+			MaxUploadBufferPerConnection: connectionWindow,
+			MaxUploadBufferPerStream:     streamWindow,
+			IdleTimeout:                  idleTimeout,
+		}),
+		Protocols: &protocols,
+		HTTP2: &http.HTTP2Config{
+			MaxReadFrameSize:              ducktape.RecommendedBufferSize,
+			MaxReceiveBufferPerConnection: connectionWindow,
+			MaxReceiveBufferPerStream:     streamWindow,
+		},
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+	}
+}
+
+// shutdownServer stops the server and waits for the requests still running, including those on connections h2c took
+// over, which server.Shutdown doesn't wait for.
 func shutdownServer(ctx context.Context, server *http.Server, requests *runningRequests) error {
 	if err := server.Shutdown(ctx); err != nil {
 		return err
