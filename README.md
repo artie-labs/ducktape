@@ -172,6 +172,7 @@ Streams NDJSON data over HTTP/2. Each line is a `RowMessage` with a `rv` (row va
 - `DUCKTAPE_FLUSH_BYTES`: Max payload size the Appender buffers before flushing, in bytes (default: `33554432`, i.e. 32 MiB). Larger values amortise round-trip cost to remote destinations (e.g. MotherDuck) at the price of more in-process memory per stream.
 - `DUCKTAPE_FLUSH_ROWS`: Max rows the Appender buffers before flushing (default: `100000`).
 - `DUCKTAPE_SCANNER_BUFFER`: Max size of a single NDJSON line read by `bufio.Scanner`, in bytes (default: `4194304`, i.e. 4 MiB).
+- `DUCKTAPE_BODY_IDLE_TIMEOUT`: How long an append waits for the client to send more data before it fails, as a Go duration (default: `5m`, `0` disables it). `/api/append-arrow` rolls back all its rows; `/api/append` keeps the rows it had already flushed. Time ducktape spends writing to DuckDB or MotherDuck doesn't count.
 
 ## Go client
 

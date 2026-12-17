@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -69,21 +71,9 @@ func main() {
 		port = "8080"
 	}
 
-	// Wrap the mux with h2c to support both HTTP/1.1 and HTTP/2
-	h2cHandler := h2c.NewHandler(mux, &http2.Server{
-		MaxReadFrameSize:             ducktape.RecommendedBufferSize,
-		MaxUploadBufferPerConnection: ducktape.RecommendedBufferSize * 16, // 16 MB connection window
-		MaxUploadBufferPerStream:     ducktape.RecommendedBufferSize * 4,  // 4 MB per stream
-		IdleTimeout:                  idleTimeout,
-	})
-
 	api.SetDraining(false)
-	server := &http.Server{
-		Addr:              "0.0.0.0:" + port,
-		Handler:           h2cHandler,
-		ReadHeaderTimeout: readHeaderTimeout,
-		IdleTimeout:       idleTimeout,
-	}
+	requests := &runningRequests{}
+	server := newServer("0.0.0.0:"+port, mux, requests)
 
 	serverErrCh := make(chan error, 1)
 	go func() {
@@ -125,10 +115,91 @@ func main() {
 	shutdownContext, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	if err := server.Shutdown(shutdownContext); err != nil {
+	if err := shutdownServer(shutdownContext, server, requests); err != nil {
 		log.Printf("Graceful shutdown failed: %v", err)
 		if closeErr := server.Close(); closeErr != nil {
 			log.Printf("Forced close failed: %v", closeErr)
 		}
+	}
+}
+
+const (
+	streamWindow     = ducktape.RecommendedBufferSize * 4  // 4 MB
+	connectionWindow = ducktape.RecommendedBufferSize * 16 // 16 MB
+)
+
+// newServer serves HTTP/1.1 and unencrypted HTTP/2. net/http serves clients that start in HTTP/2 itself, so on Shutdown
+// it sends them GOAWAY and waits for their requests. h2c still handles the HTTP/1.1 "Upgrade: h2c" handshake, but it
+// takes those connections over from the server, so requests tracks them for shutdown.
+func newServer(addr string, handler http.Handler, requests *runningRequests) *http.Server {
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	return &http.Server{
+		Addr: addr,
+		Handler: h2c.NewHandler(requests.track(handler), &http2.Server{
+			MaxReadFrameSize:             ducktape.RecommendedBufferSize,
+			MaxUploadBufferPerConnection: connectionWindow,
+			MaxUploadBufferPerStream:     streamWindow,
+			IdleTimeout:                  idleTimeout,
+		}),
+		Protocols: &protocols,
+		HTTP2: &http.HTTP2Config{
+			MaxReadFrameSize:              ducktape.RecommendedBufferSize,
+			MaxReceiveBufferPerConnection: connectionWindow,
+			MaxReceiveBufferPerStream:     streamWindow,
+		},
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+	}
+}
+
+// shutdownServer stops the server and waits for the requests still running, including those on connections h2c took
+// over, which server.Shutdown doesn't wait for.
+func shutdownServer(ctx context.Context, server *http.Server, requests *runningRequests) error {
+	if err := server.Shutdown(ctx); err != nil {
+		return err
+	}
+	return requests.wait(ctx)
+}
+
+// runningRequests counts the requests in progress, so shutdown can wait for them.
+type runningRequests struct {
+	mu       sync.Mutex
+	stopping bool
+	wg       sync.WaitGroup
+}
+
+func (r *runningRequests) track(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.mu.Lock()
+		if r.stopping {
+			r.mu.Unlock()
+			http.Error(w, "ducktape is shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		r.wg.Add(1)
+		r.mu.Unlock()
+		defer r.wg.Done()
+		next.ServeHTTP(w, req)
+	})
+}
+
+// wait refuses new requests, then waits until the running ones finish or ctx ends.
+func (r *runningRequests) wait(ctx context.Context) error {
+	r.mu.Lock()
+	r.stopping = true
+	r.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("requests still running: %w", ctx.Err())
 	}
 }

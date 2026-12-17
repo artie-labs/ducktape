@@ -838,3 +838,53 @@ func TestAppendArrow_CanceledContextDropsView(t *testing.T) {
 		})
 	}
 }
+
+func TestAppendArrow_SilentBody(t *testing.T) {
+	const eosBytes = 8
+	schemaOnly := buildArrowIPC(t, testArrowSchema)
+	full := arrowStream(t, 2000)
+
+	t.Run("before any byte", func(t *testing.T) {
+		assertSilentAppendFails(t, ducktape.AppendArrowRoute, nil)
+	})
+	t.Run("in the middle of the schema", func(t *testing.T) {
+		assertSilentAppendFails(t, ducktape.AppendArrowRoute, schemaOnly[:40])
+	})
+	t.Run("after the schema", func(t *testing.T) {
+		assertSilentAppendFails(t, ducktape.AppendArrowRoute, schemaOnly[:len(schemaOnly)-eosBytes])
+	})
+	t.Run("in the middle of a batch", func(t *testing.T) {
+		assertSilentAppendFails(t, ducktape.AppendArrowRoute, full[:len(full)-2000])
+	})
+	t.Run("between batches", func(t *testing.T) {
+		assertSilentAppendFails(t, ducktape.AppendArrowRoute, full[:len(full)-eosBytes])
+	})
+	t.Run("after the end-of-stream marker", func(t *testing.T) {
+		assertSilentAppendFails(t, ducktape.AppendArrowRoute, full)
+	})
+}
+
+func TestAppendArrow_ClientCancelled(t *testing.T) {
+	logs := captureLogs(t)
+	dsn := t.TempDir() + "/cancelled.db"
+	createItems(t, dsn)
+
+	full := arrowStream(t, 2000)
+	req := startAppend(t, ducktape.AppendArrowRoute, dsn, "cancelled")
+	if _, err := req.body.Write(full[:len(full)-2000]); err != nil {
+		t.Fatalf("failed to send the prefix: %v", err)
+	}
+	req.cancel()
+
+	select {
+	case <-req.handlerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("append still running 5s after the client cancelled")
+	}
+	if !strings.Contains(logs.String(), "returning internal server error") {
+		t.Fatalf("expected the cancelled append to be logged, got %q", logs.String())
+	}
+	if n := countItems(t, dsn); n != 0 {
+		t.Fatalf("expected 0 committed rows, got %d", n)
+	}
+}
