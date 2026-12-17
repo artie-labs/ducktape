@@ -59,7 +59,7 @@ func handleZerobusAppendArrow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rowsAppended, err := ZerobusAppendArrow(r.Context(), target, r.Body)
+	rowsAppended, err := ZerobusAppendArrow(r.Context(), target, pumpBody(r))
 	if err != nil {
 		errMsg := err.Error()
 		handleInternalServerErrorJSON(w, ducktape.AppendResponse{Error: &errMsg}, err)
