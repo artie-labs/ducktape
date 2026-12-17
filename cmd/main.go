@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -70,7 +72,8 @@ func main() {
 	}
 
 	// Wrap the mux with h2c to support both HTTP/1.1 and HTTP/2
-	h2cHandler := h2c.NewHandler(mux, &http2.Server{
+	requests := &runningRequests{}
+	h2cHandler := h2c.NewHandler(requests.track(mux), &http2.Server{
 		MaxReadFrameSize:             ducktape.RecommendedBufferSize,
 		MaxUploadBufferPerConnection: ducktape.RecommendedBufferSize * 16, // 16 MB connection window
 		MaxUploadBufferPerStream:     ducktape.RecommendedBufferSize * 4,  // 4 MB per stream
@@ -125,10 +128,60 @@ func main() {
 	shutdownContext, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	if err := server.Shutdown(shutdownContext); err != nil {
+	if err := shutdownServer(shutdownContext, server, requests); err != nil {
 		log.Printf("Graceful shutdown failed: %v", err)
 		if closeErr := server.Close(); closeErr != nil {
 			log.Printf("Forced close failed: %v", closeErr)
 		}
+	}
+}
+
+// shutdownServer stops the server and waits for the requests still running. h2c takes each HTTP/2 connection over from the
+// server, so server.Shutdown doesn't wait for the appends on them.
+func shutdownServer(ctx context.Context, server *http.Server, requests *runningRequests) error {
+	if err := server.Shutdown(ctx); err != nil {
+		return err
+	}
+	return requests.wait(ctx)
+}
+
+// runningRequests counts the requests in progress, so shutdown can wait for them.
+type runningRequests struct {
+	mu       sync.Mutex
+	stopping bool
+	wg       sync.WaitGroup
+}
+
+func (r *runningRequests) track(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.mu.Lock()
+		if r.stopping {
+			r.mu.Unlock()
+			http.Error(w, "ducktape is shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		r.wg.Add(1)
+		r.mu.Unlock()
+		defer r.wg.Done()
+		next.ServeHTTP(w, req)
+	})
+}
+
+// wait refuses new requests, then waits until the running ones finish or ctx ends.
+func (r *runningRequests) wait(ctx context.Context) error {
+	r.mu.Lock()
+	r.stopping = true
+	r.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("requests still running: %w", ctx.Err())
 	}
 }
