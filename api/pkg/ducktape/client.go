@@ -19,6 +19,7 @@ import (
 
 type Client struct {
 	baseURL    string
+	transport  *http2.Transport
 	httpClient *http.Client
 	authToken  string
 }
@@ -34,15 +35,15 @@ func WithAuthToken(token string) ClientOption {
 func NewClient(baseURL string, opts ...ClientOption) *Client {
 	tr := &http2.Transport{
 		AllowHTTP: true,
-		// Below the server's 2m idle timeout, so the client closes idle connections
-		// first and an Append (non-retryable pipe body) doesn't race the server's idle GOAWAY.
+		// Below the server's 2m idle timeout, so the client closes idle connections first and a request doesn't race the
+		// server's idle GOAWAY. Appends don't share these connections (see doOnOwnConnection).
 		IdleConnTimeout: 90 * time.Second,
 		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, network, addr)
 		},
 	}
-	c := &Client{baseURL: baseURL, httpClient: &http.Client{Transport: tr}}
+	c := &Client{baseURL: baseURL, transport: tr, httpClient: &http.Client{Transport: tr}}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
@@ -344,7 +345,7 @@ func streamAppend(
 	req.Body = pr
 
 	appendResp, err := func() (*AppendResponse, error) {
-		resp, err := c.httpClient.Do(req)
+		resp, err := c.doOnOwnConnection(req)
 		if err != nil {
 			return nil, err
 		}
@@ -369,4 +370,49 @@ func streamAppend(
 		return nil, streamErr
 	}
 	return appendResp, err
+}
+
+// doOnOwnConnection sends req on a new HTTP/2 connection that nothing else uses, and closes the connection once the
+// response body is closed.
+//
+// HTTP/2 streams on one connection share its flow-control window. An append the server has stopped reading (MotherDuck
+// is stalled) keeps its share of that window full, so enough of them would starve every other append on the
+// connection. On its own connection, an append can only hold up itself.
+func (c *Client) doOnOwnConnection(req *http.Request) (*http.Response, error) {
+	addr := req.URL.Host
+	if req.URL.Port() == "" {
+		port := "80"
+		if req.URL.Scheme == "https" {
+			port = "443"
+		}
+		addr = net.JoinHostPort(req.URL.Hostname(), port)
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(req.Context(), "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	cc, err := c.transport.NewClientConn(conn)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	resp, err := cc.RoundTrip(req)
+	if err != nil {
+		cc.Close()
+		return nil, err
+	}
+	resp.Body = &connClosingBody{ReadCloser: resp.Body, conn: cc}
+	return resp, nil
+}
+
+type connClosingBody struct {
+	io.ReadCloser
+	conn *http2.ClientConn
+}
+
+func (b *connClosingBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.conn.Close()
+	return err
 }
