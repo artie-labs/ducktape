@@ -530,7 +530,7 @@ func TestHandleAppendArrowHTTP1Rejected(t *testing.T) {
 }
 
 func TestAppendArrow_MallocatorZeroLeak(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	schema := testArrowSchema
 	batchFill := func(start int64) func(*array.RecordBuilder) {
 		return func(b *array.RecordBuilder) {
@@ -660,7 +660,7 @@ func (c *cancelOnEOFReader) Read(p []byte) (int, error) {
 
 func TestAppendArrow_CanceledContext(t *testing.T) {
 	t.Run("already canceled before start does not read input", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
 		dsn := t.TempDir() + "/cancel_start.db"
@@ -672,13 +672,13 @@ func TestAppendArrow_CanceledContext(t *testing.T) {
 
 	t.Run("canceled before commit rolls back without committing", func(t *testing.T) {
 		dsn := t.TempDir() + "/cancel_commit.db"
-		if _, err := Execute(context.Background(), dsn, ducktape.ExecuteRequest{
+		if _, err := Execute(t.Context(), dsn, ducktape.ExecuteRequest{
 			Statements: []ducktape.ExecuteStatement{{Query: `CREATE TABLE items (id BIGINT, name VARCHAR)`}},
 		}); err != nil {
 			t.Fatalf("failed to create table: %v", err)
 		}
 
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		r := &cancelOnEOFReader{r: bytes.NewReader(arrowStream(t, 10)), cancel: cancel}
 
@@ -687,7 +687,7 @@ func TestAppendArrow_CanceledContext(t *testing.T) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 
-		result, err := Query(context.Background(), dsn, ducktape.QueryRequest{Query: "SELECT COUNT(*) AS cnt FROM items"})
+		result, err := Query(t.Context(), dsn, ducktape.QueryRequest{Query: "SELECT COUNT(*) AS cnt FROM items"})
 		if err != nil {
 			t.Fatalf("failed to query: %v", err)
 		}
@@ -698,7 +698,7 @@ func TestAppendArrow_CanceledContext(t *testing.T) {
 }
 
 func TestAppendArrow_DropsViewOnSuccessAndError(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dsn := t.TempDir() + "/views.db"
 	if _, err := Execute(ctx, dsn, ducktape.ExecuteRequest{
 		Statements: []ducktape.ExecuteStatement{{Query: `CREATE TABLE items (id BIGINT, name VARCHAR)`}},
@@ -801,13 +801,13 @@ func TestAppendArrow_CanceledContextDropsView(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dsn := t.TempDir() + "/cancel_view.db"
-			if _, err := Execute(context.Background(), dsn, ducktape.ExecuteRequest{
+			if _, err := Execute(t.Context(), dsn, ducktape.ExecuteRequest{
 				Statements: []ducktape.ExecuteStatement{{Query: `CREATE TABLE items (id BIGINT, name VARCHAR)`}},
 			}); err != nil {
 				t.Fatalf("failed to create table: %v", err)
 			}
 
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			r := &cancelAtReader{r: bytes.NewReader(stream), n: tc.cancelAt, cancel: cancel, disconnect: tc.disconnect}
 			alloc := mallocator.NewMallocator()
@@ -818,7 +818,7 @@ func TestAppendArrow_CanceledContextDropsView(t *testing.T) {
 				t.Errorf("C-heap leak detected: AllocatedBytes() = %d, want 0", got)
 			}
 
-			views, err := Query(context.Background(), dsn, ducktape.QueryRequest{
+			views, err := Query(t.Context(), dsn, ducktape.QueryRequest{
 				Query: `SELECT view_name FROM duckdb_views() WHERE view_name LIKE '__ducktape_arrow_%'`,
 			})
 			if err != nil {
@@ -828,7 +828,7 @@ func TestAppendArrow_CanceledContextDropsView(t *testing.T) {
 				t.Errorf("expected 0 leaked views, got %+v", views)
 			}
 
-			rows, err := Query(context.Background(), dsn, ducktape.QueryRequest{Query: "SELECT COUNT(*) AS cnt FROM items"})
+			rows, err := Query(t.Context(), dsn, ducktape.QueryRequest{Query: "SELECT COUNT(*) AS cnt FROM items"})
 			if err != nil {
 				t.Fatalf("failed to count rows: %v", err)
 			}

@@ -4,7 +4,6 @@ package api
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"io"
 	"runtime"
@@ -132,7 +131,7 @@ func buildRepeatableArrowIPC(tb testing.TB, batchRows, rowSize int) (schemaMsg, 
 
 func setupArrowBenchTable(tb testing.TB, dsn string) {
 	tb.Helper()
-	if _, err := Execute(context.Background(), dsn, ducktape.ExecuteRequest{
+	if _, err := Execute(tb.Context(), dsn, ducktape.ExecuteRequest{
 		Statements: []ducktape.ExecuteStatement{{
 			Query: `CREATE TABLE bench_items (
 				id BIGINT,
@@ -180,7 +179,7 @@ func BenchmarkAppendArrow_Concurrent4x250k(b *testing.B) {
 
 func runArrowAppendBench(b *testing.B, schemaMsg, batchMsg, eos []byte, numBatches, concurrency int) {
 	b.Helper()
-	ctx := context.Background()
+	ctx := b.Context()
 	streamBytes := int64(len(schemaMsg) + len(batchMsg)*numBatches + len(eos))
 
 	runtime.GC()
