@@ -123,7 +123,7 @@ func TestShutdown_GivesUpAtDeadline(t *testing.T) {
 		close(started)
 		<-release
 	}))
-	go h2cPost(t, addr, "/")
+	go postHTTP2(t, addr, "/")
 	<-started
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -133,8 +133,8 @@ func TestShutdown_GivesUpAtDeadline(t *testing.T) {
 	}
 }
 
-// Once shutdown has started, a request on a connection h2c took over is refused instead of left to be cut off when the
-// process exits.
+// Once the wait starts, a new request is refused instead of left to be cut off when the process exits. By then net/http
+// has closed its own connections, so in practice this only reaches connections h2c took over.
 func TestShutdown_RefusesNewRequests(t *testing.T) {
 	release := make(chan struct{})
 	started := make(chan struct{}, 1)
@@ -144,7 +144,7 @@ func TestShutdown_RefusesNewRequests(t *testing.T) {
 			<-release
 		}
 	}))
-	go h2cPost(t, addr, "/slow")
+	go postHTTP2(t, addr, "/slow")
 	<-started
 
 	waited := make(chan error, 1)
@@ -163,7 +163,7 @@ func TestShutdown_RefusesNewRequests(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	if status := h2cPost(t, addr, "/new"); status != http.StatusServiceUnavailable {
+	if status := postHTTP2(t, addr, "/new"); status != http.StatusServiceUnavailable {
 		t.Errorf("expected a new request to get 503 during shutdown, got %d", status)
 	}
 	close(release)
@@ -172,7 +172,7 @@ func TestShutdown_RefusesNewRequests(t *testing.T) {
 	}
 }
 
-func h2cPost(t *testing.T, addr string, path string) int {
+func postHTTP2(t *testing.T, addr string, path string) int {
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+path, nil)
 	if err != nil {
 		t.Errorf("failed to build the request: %v", err)
@@ -206,7 +206,7 @@ func TestShutdown_SendsGoAway(t *testing.T) {
 			<-release
 		}
 	}))
-	go h2cPost(t, addr, "/slow")
+	go postHTTP2(t, addr, "/slow")
 	<-started
 	go shutdownServer(context.Background(), server, requests)
 	defer close(release)
