@@ -263,3 +263,18 @@ func TestEnvDurationDefault(t *testing.T) {
 		}
 	}
 }
+
+// pumpBody can only interrupt a read on HTTP/2: net/http's HTTP/1 body blocks Close behind a running Read. Every route
+// that pumps its body must turn HTTP/1 away first.
+func TestPumpedRoutes_RejectHTTP1(t *testing.T) {
+	for _, handler := range []http.HandlerFunc{handleAppend, handleAppendArrow, handleZerobusAppendArrow} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{}"))
+		req.ProtoMajor = 1
+		req.Proto = "HTTP/1.1"
+		w := httptest.NewRecorder()
+		handler(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 for HTTP/1.1, got %d", w.Code)
+		}
+	}
+}

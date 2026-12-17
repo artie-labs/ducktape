@@ -189,7 +189,7 @@ func Append(ctx context.Context, dsn string, database string, schema string, tab
 		if err := json.Unmarshal(line, &rowMsg); err != nil {
 			// After a failed read, the Scanner still returns the partial last line. Report the read error, not the bad JSON.
 			if readErr := scanner.Err(); readErr != nil {
-				err = readErr
+				return 0, 0, fmt.Errorf("failed to read request stream for database %s, schema %s, table %s: %w", database, schema, table, readErr)
 			}
 			return 0, 0, fmt.Errorf("failed to unmarshal row message for database %s, schema %s, table %s: %w", database, schema, table, err)
 		}
