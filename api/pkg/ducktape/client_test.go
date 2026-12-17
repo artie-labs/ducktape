@@ -1,14 +1,18 @@
 package ducktape
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
@@ -342,5 +346,135 @@ func TestClientWithAuthToken(t *testing.T) {
 		if gotAuth != "" {
 			t.Fatalf("expected empty Authorization header, got %q", gotAuth)
 		}
+	}
+}
+
+// An append the server stopped reading keeps its stream window full. However many there are, another append from the
+// same client must still get its data through.
+func TestAppendArrow_StalledAppendsDontStarveOthers(t *testing.T) {
+	const stalled = 8
+	release := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(DuckDBTableHeader) == "stalled" {
+			<-release
+			return
+		}
+		var resp AppendResponse
+		if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			msg := err.Error()
+			resp.Error = &msg
+		} else if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			msg := err.Error()
+			resp.Error = &msg
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	// The same windows as the ducktape server: 4 MB per stream and 16 MB per connection.
+	server := httptest.NewUnstartedServer(handler)
+	server.Config.Protocols = new(http.Protocols)
+	server.Config.Protocols.SetUnencryptedHTTP2(true)
+	server.Config.HTTP2 = &http.HTTP2Config{
+		MaxReceiveBufferPerStream:     4 * RecommendedBufferSize,
+		MaxReceiveBufferPerConnection: 16 * RecommendedBufferSize,
+	}
+	server.Start()
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(release) })
+
+	client := NewClient(server.URL)
+	unmarshal := func(b []byte) (*AppendResponse, error) {
+		var resp AppendResponse
+		return &resp, json.Unmarshal(b, &resp)
+	}
+
+	// Each stalled append sends at least 3 MB, so together they would use up a shared 16 MB connection window.
+	var filled sync.WaitGroup
+	for range stalled {
+		filled.Add(1)
+		chunks := func(yield func([]byte, error) bool) {
+			for i := 0; ; i++ {
+				if i == 4 {
+					filled.Done()
+				}
+				if !yield(make([]byte, RecommendedBufferSize), nil) {
+					return
+				}
+			}
+		}
+		go func() {
+			_, _ = client.AppendArrow(context.Background(), "", "db", "main", "stalled", chunks, unmarshal)
+		}()
+	}
+	sent := make(chan struct{})
+	go func() { filled.Wait(); close(sent) }()
+	select {
+	case <-sent:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stalled appends couldn't fill their own stream windows")
+	}
+
+	healthy := func(yield func([]byte, error) bool) { yield([]byte("a row"), nil) }
+	resp, err := client.AppendArrow(t.Context(), "", "db", "main", "healthy", healthy, unmarshal)
+	if err != nil {
+		t.Fatalf("healthy append failed: %v", err)
+	}
+	if resp.Error != nil {
+		t.Fatalf("healthy append got no data: %s", *resp.Error)
+	}
+}
+
+// Each append opens a connection of its own, so it must close it however the append ends.
+func TestAppendArrow_ClosesItsConnection(t *testing.T) {
+	var open atomic.Int64
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get(DuckDBTableHeader) {
+		case "error":
+			w.WriteHeader(http.StatusInternalServerError)
+			errMsg := "boom"
+			_ = json.NewEncoder(w).Encode(AppendResponse{Error: &errMsg})
+		case "slow":
+			<-r.Context().Done()
+		default:
+			readAllHandler(w, r)
+		}
+	}))
+	server.Config.Protocols = new(http.Protocols)
+	server.Config.Protocols.SetUnencryptedHTTP2(true)
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			open.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			open.Add(-1)
+		}
+	}
+	server.Start()
+	t.Cleanup(server.Close)
+
+	client := NewClient(server.URL)
+	unmarshal := func(b []byte) (*AppendResponse, error) {
+		var resp AppendResponse
+		return &resp, json.Unmarshal(b, &resp)
+	}
+	chunks := func(yield func([]byte, error) bool) { yield([]byte("a row"), nil) }
+
+	if _, err := client.AppendArrow(t.Context(), "", "db", "main", "ok", chunks, unmarshal); err != nil {
+		t.Fatalf("append failed: %v", err)
+	}
+	if resp, err := client.AppendArrow(t.Context(), "", "db", "main", "error", chunks, unmarshal); err != nil || resp.Error == nil {
+		t.Fatalf("expected the server's error, got %+v, %v", resp, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := client.AppendArrow(ctx, "", "db", "main", "slow", chunks, unmarshal); err == nil {
+		t.Fatal("expected the cancelled append to fail")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for open.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d connections still open after the appends ended", open.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
