@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -74,9 +75,12 @@ func ZerobusAppendArrow(ctx context.Context, target zerobusTarget, input io.Read
 
 // readArrowBatches reads the Arrow IPC stream in input. It passes the schema to start as IPC bytes holding only the
 // schema, then each record batch to ingest as IPC bytes holding the schema and that batch, the forms Zerobus takes. A
-// batch over zerobusBatchRows rows is sent in slices of at most that many. It returns the rows read.
+// batch over zerobusBatchRows rows is sent in slices of at most that many. It returns the rows read. A stream that ends
+// without its end-of-stream marker is an error, even though the batches before the cut were already sent.
 func readArrowBatches(input io.Reader, start func(schemaIPC []byte) error, ingest func(batchIPC []byte) error) (int64, error) {
-	reader, err := ipc.NewReader(input)
+	// arrow-go's reader treats a stream cut off between messages as a normal end, so check for the marker ourselves.
+	msgReader := &eosMessageReader{MessageReader: ipc.NewMessageReader(input)}
+	reader, err := ipc.NewReaderFromMessageReader(msgReader)
 	if err != nil {
 		return 0, fmt.Errorf("failed to read the arrow IPC stream: %w", err)
 	}
@@ -110,6 +114,9 @@ func readArrowBatches(input io.Reader, start func(schemaIPC []byte) error, inges
 	}
 	if err := reader.Err(); err != nil {
 		return 0, fmt.Errorf("failed to read the arrow IPC stream: %w", err)
+	}
+	if !msgReader.sawEOS.Load() {
+		return 0, errors.New("incomplete arrow IPC stream: missing end-of-stream marker")
 	}
 	return rows, nil
 }

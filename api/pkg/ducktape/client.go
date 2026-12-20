@@ -224,9 +224,10 @@ type ZerobusTarget struct {
 }
 
 // AppendZerobusArrow streams an Arrow IPC stream into a Databricks table through Zerobus's Arrow Flight path. chunks
-// are written back to back and must form one IPC stream: a schema matching the table's columns, then record batches.
-// Ducktape sends the batches to Zerobus with zstd compression. It returns once Zerobus has acknowledged every row, and
-// delivery is at-least-once: a failed append may have written some rows, so a retry can write them twice.
+// are written back to back and must form one complete IPC stream (ending with an EOS marker, e.g. from
+// ipc.Writer.Close): a schema matching the table's columns, then record batches. Ducktape sends the batches to Zerobus
+// with zstd compression. It returns once Zerobus has acknowledged every row, and delivery is at-least-once: a failed
+// append may have written some rows, so a retry can write them twice.
 func (c *Client) AppendZerobusArrow(
 	ctx context.Context,
 	target ZerobusTarget,
