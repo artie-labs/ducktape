@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync/atomic"
 
 	jsoniter "github.com/json-iterator/go"
@@ -91,10 +92,21 @@ func handleBadRequestJSON[T any](w http.ResponseWriter, response T, err error) {
 	w.Write(body)
 }
 
+// motherDuckTrialEndedMessage is how MotherDuck rejects every connection once an organization's trial expires.
+const motherDuckTrialEndedMessage = "Your MotherDuck trial has ended"
+
+// handleInternalServerErrorJSON returns a 500, or a 402 when the customer has to pick a MotherDuck plan. The 402 is
+// logged as a warning because the ducktape monitor pages on error logs.
 func handleInternalServerErrorJSON[T any](w http.ResponseWriter, response T, err error) {
-	slog.Error("returning internal server error", slog.Any("error", err))
+	status := http.StatusInternalServerError
+	if strings.Contains(err.Error(), motherDuckTrialEndedMessage) {
+		status = http.StatusPaymentRequired
+		slog.Warn("returning payment required", slog.Any("error", err))
+	} else {
+		slog.Error("returning internal server error", slog.Any("error", err))
+	}
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusInternalServerError)
+	w.WriteHeader(status)
 
 	body, marshalErr := json.Marshal(response)
 	if marshalErr != nil {
