@@ -10,8 +10,9 @@ const (
 	AppendArrowRoute = "/api/append-arrow"
 	PingRoute        = "/api/ping"
 
-	// ZerobusAppendArrowRoute streams an Arrow IPC stream (a schema, then record batches) into a Databricks Delta
-	// table through Zerobus's Arrow Flight path. The schema's field names and types must match the table's.
+	// ZerobusAppendArrowRoute streams an Arrow IPC stream (a schema, record batches, and an end-of-stream marker via
+	// ipc.Writer.Close) into a Databricks Delta table through Zerobus's Arrow Flight path. The schema's field names and
+	// types must match the table's.
 	ZerobusAppendArrowRoute = "/api/zerobus/append-arrow"
 
 	// ZerobusCheckRoute opens a Zerobus stream for a table and closes it without writing, to check the endpoint, the

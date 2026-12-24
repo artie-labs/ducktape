@@ -39,6 +39,34 @@ func arrowStream(t *testing.T, rows int) []byte {
 	return buf.Bytes()
 }
 
+// twoBatchStream returns an IPC stream with two one-row record batches and the length of its prefix that ends right
+// after the first batch.
+func twoBatchStream(t *testing.T) ([]byte, int) {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := ipc.NewWriter(&buf, ipc.WithSchema(testArrowSchema))
+	var firstBatchEnd int
+	for id := range 2 {
+		builder := array.NewRecordBuilder(memory.DefaultAllocator, testArrowSchema)
+		builder.Field(0).(*array.Int64Builder).Append(int64(id))
+		builder.Field(1).(*array.StringBuilder).Append("row")
+		record := builder.NewRecordBatch()
+		err := writer.Write(record)
+		record.Release()
+		builder.Release()
+		if err != nil {
+			t.Fatalf("failed to write the record: %v", err)
+		}
+		if id == 0 {
+			firstBatchEnd = buf.Len()
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("failed to close the writer: %v", err)
+	}
+	return buf.Bytes(), firstBatchEnd
+}
+
 // decodeIPC returns the schema and the row count of each record batch in an IPC stream.
 func decodeIPC(t *testing.T, data []byte) (*arrow.Schema, []int64) {
 	t.Helper()
@@ -106,6 +134,58 @@ func TestReadArrowBatches(t *testing.T) {
 		})
 		if err == nil {
 			t.Fatal("expected an error")
+		}
+	}
+	{
+		// A stream cut off between batches, without its end-of-stream marker, fails even though the first batch was
+		// already sent.
+		stream, firstBatchEnd := twoBatchStream(t)
+		var ingested int
+		_, err := readArrowBatches(bytes.NewReader(stream[:firstBatchEnd]), func([]byte) error {
+			return nil
+		}, func([]byte) error {
+			ingested++
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "end-of-stream marker") {
+			t.Fatalf("expected a missing end-of-stream marker error, got %v", err)
+		}
+		if ingested != 1 {
+			t.Fatalf("expected the first batch to be sent, got %d batches", ingested)
+		}
+	}
+	{
+		// A stream cut off right after the schema fails too.
+		var buf bytes.Buffer
+		writer := ipc.NewWriter(&buf, ipc.WithSchema(testArrowSchema))
+		if err := writer.Close(); err != nil {
+			t.Fatalf("failed to close the writer: %v", err)
+		}
+		schemaOnly := buf.Bytes()[:buf.Len()-8]
+		_, err := readArrowBatches(bytes.NewReader(schemaOnly), func([]byte) error {
+			return nil
+		}, func([]byte) error {
+			t.Fatal("ingest shouldn't be called")
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "end-of-stream marker") {
+			t.Fatalf("expected a missing end-of-stream marker error, got %v", err)
+		}
+	}
+	{
+		// The legacy 4-byte end-of-stream marker also ends a stream.
+		stream, _ := twoBatchStream(t)
+		legacy := append(bytes.Clone(stream[:len(stream)-8]), 0x00, 0x00, 0x00, 0x00)
+		rows, err := readArrowBatches(bytes.NewReader(legacy), func([]byte) error {
+			return nil
+		}, func([]byte) error {
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if rows != 2 {
+			t.Fatalf("expected 2 rows, got %d", rows)
 		}
 	}
 }
