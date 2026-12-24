@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync/atomic"
 
 	jsoniter "github.com/json-iterator/go"
@@ -91,8 +92,22 @@ func handleBadRequestJSON[T any](w http.ResponseWriter, response T, err error) {
 	w.Write(body)
 }
 
+// Only match the driver's response during connection validation. Query errors can echo arbitrary input.
+func isExpiredMotherDuckTrial(err error) bool {
+	if !strings.HasPrefix(err.Error(), "failed to validate the DB connection for ") {
+		return false
+	}
+	cause := errors.Unwrap(err)
+	return cause != nil && strings.HasPrefix(cause.Error(), "Invalid Error: Your MotherDuck trial has ended.")
+}
+
 func handleInternalServerErrorJSON[T any](w http.ResponseWriter, response T, err error) {
-	slog.Error("returning internal server error", slog.Any("error", err))
+	if isExpiredMotherDuckTrial(err) {
+		// Only the customer's MotherDuck admin can restore access. Keep the failure visible without paging.
+		slog.Warn("returning internal server error", slog.Any("error", err), slog.String("error_scope", "customer"))
+	} else {
+		slog.Error("returning internal server error", slog.Any("error", err))
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusInternalServerError)
 
