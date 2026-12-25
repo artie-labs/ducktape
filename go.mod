@@ -5,10 +5,10 @@ go 1.27.4
 require (
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/artie-labs/ducktape/api v0.0.0
-	github.com/databricks/zerobus-sdk/go v1.8.0
+	github.com/databricks/zerobus-sdk/go v1.10.0
 	github.com/duckdb/duckdb-go/v2 v2.10505.0
 	github.com/json-iterator/go v1.1.12
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
 )
 
